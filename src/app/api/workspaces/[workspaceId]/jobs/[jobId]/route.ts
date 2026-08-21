@@ -53,30 +53,90 @@ export async function GET(
 
     const job = jobRes.rows[0];
 
-    let source: { type: string; name: string | null } | null = null;
-    if (job.source_id) {
-      const sourceRes = await query<{ type: string; name: string | null }>(
-        'SELECT type, name FROM sources WHERE id = $1',
-        [job.source_id]
-      );
-      source = sourceRes.rows[0] || null;
-    }
+    const [sourceRes, entityRes, attemptsRes, eventsRes] = await Promise.all([
+      job.source_id
+        ? query<{ type: string; name: string | null }>(
+            'SELECT type, name FROM sources WHERE id = $1',
+            [job.source_id]
+          )
+        : Promise.resolve({ rows: [] } as any),
+      job.source_id && job.target_identifier
+        ? query<{ id: string; name: string; entity_type: string }>(
+            `SELECT me.id, me.name, me.entity_type
+             FROM entity_source_links esl
+             JOIN monitored_entities me ON me.id = esl.monitored_entity_id
+             WHERE esl.source_id = $1 AND esl.platform_identifier = $2`,
+            [job.source_id, job.target_identifier]
+          )
+        : Promise.resolve({ rows: [] } as any),
+      query(`
+        SELECT id,
+               attempt_number,
+               status,
+               provider,
+               provider_run_id,
+               provider_status,
+               processing_stage,
+               next_action_at,
+               dispatch_started_at,
+               dispatched_at,
+               provider_started_at,
+               provider_finished_at,
+               processing_started_at,
+               completed_at,
+               processing_retry_count,
+               failure_stage,
+               failure_code,
+               error_message,
+               retryable,
+               result_summary,
+               created_at,
+               updated_at
+        FROM collection_job_attempts
+        WHERE collection_job_id = $1
+        ORDER BY attempt_number DESC
+      `, [job.id]),
+      query(`
+        SELECT id,
+               attempt_id,
+               event_type,
+               stage,
+               from_status,
+               to_status,
+               details,
+               created_at
+        FROM collection_job_events
+        WHERE collection_job_id = $1
+        ORDER BY created_at, id
+      `, [job.id]),
+    ]);
 
-    let entity: { id: string; name: string; entity_type: string } | null = null;
-    if (job.source_id && job.target_identifier) {
-      const entityRes = await query<{ id: string; name: string; entity_type: string }>(
-        `SELECT me.id, me.name, me.entity_type
-         FROM entity_source_links esl
-         JOIN monitored_entities me ON me.id = esl.monitored_entity_id
-         WHERE esl.source_id = $1 AND esl.platform_identifier = $2`,
-        [job.source_id, job.target_identifier]
-      );
-      entity = entityRes.rows[0] || null;
-    }
+    const source = sourceRes.rows[0] || null;
+    const entity = entityRes.rows[0] || null;
+    const attempts = attemptsRes.rows;
+    const events = eventsRes.rows;
 
     const { duration_ms, elapsed_ms } = computeDuration(job.started_at, job.completed_at);
 
-    return NextResponse.json({ job: { ...job, source, entity, duration_ms, elapsed_ms } });
+    return NextResponse.json({
+      job: {
+        ...job,
+        source,
+        entity,
+        duration_ms,
+        elapsed_ms,
+        attempt_count: attempts.length,
+        current_attempt: attempts[0] ?? null,
+        attempts,
+        events,
+        retry_budget: {
+          used: job.retry_count,
+          remaining: Math.max(0, job.max_retries - job.retry_count),
+          additional_retries: job.max_retries,
+          maximum_attempts: job.max_retries + 1,
+        },
+      },
+    });
   } catch (err: any) {
     console.error('API Error in GET /api/jobs/[jobId]:', err);
     return NextResponse.json(

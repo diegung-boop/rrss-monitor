@@ -3,10 +3,14 @@
  * Tracks applied migrations in a _migrations table to avoid re-applying.
  * Usage: npx tsx scripts/apply-migrations.ts
  */
-import * as fs from 'fs';
 import * as path from 'path';
 import { config } from 'dotenv';
 import pg from 'pg';
+import {
+  bootstrapMigrationState,
+  readMigrationFiles,
+  withMigrationAdvisoryLock,
+} from './migration-state';
 
 config({ path: '.env.local' });
 
@@ -20,11 +24,9 @@ if (!DATABASE_URL) {
 
 async function main() {
   const migrationsDir = path.join(process.cwd(), 'supabase', 'migrations');
-  const files = fs.readdirSync(migrationsDir)
-    .filter(f => f.endsWith('.sql'))
-    .sort();
+  const migrations = readMigrationFiles(migrationsDir);
 
-  if (files.length === 0) {
+  if (migrations.length === 0) {
     console.log('No migration files found.');
     return;
   }
@@ -39,50 +41,51 @@ async function main() {
     await client.connect();
     console.log('✓ Connected.\n');
 
-    // Ensure migration tracking table exists
-    await client.query(`
-      CREATE TABLE IF NOT EXISTS _migrations (
-        name text PRIMARY KEY,
-        applied_at timestamptz NOT NULL DEFAULT now()
-      )
-    `);
-
-    // Get already-applied migrations
-    const { rows: applied } = await client.query('SELECT name FROM _migrations ORDER BY name');
-    const appliedSet = new Set(applied.map(r => r.name));
-
-    const pending = files.filter(f => !appliedSet.has(f));
-
-    if (pending.length === 0) {
-      console.log(`All ${files.length} migration(s) already applied. Nothing to do.`);
-      return;
-    }
-
-    console.log(`Total: ${files.length} | Applied: ${appliedSet.size} | Pending: ${pending.length}\n`);
-
-    for (const file of pending) {
-      const filePath = path.join(migrationsDir, file);
-      const sql = fs.readFileSync(filePath, 'utf-8');
-
-      console.log(`Applying: ${file}...`);
-      try {
-        await client.query('BEGIN');
-        await client.query(sql);
-        await client.query('INSERT INTO _migrations (name) VALUES ($1)', [file]);
-        await client.query('COMMIT');
-        console.log(`  ✓ ${file} applied successfully`);
-      } catch (error: any) {
-        await client.query('ROLLBACK');
-        console.error(`  ✗ ${file} failed:`);
-        console.error(`    ${error.message}`);
-        process.exit(1);
+    await withMigrationAdvisoryLock(client, async () => {
+      const bootstrap = await bootstrapMigrationState(client, migrations);
+      if (bootstrap.trustOnFirstUseCount > 0) {
+        console.log(
+          `✓ Bootstrapped SHA-256 checksums for ${bootstrap.trustOnFirstUseCount} legacy migration(s).\n`
+        );
       }
-    }
 
-    console.log('\n✓ All pending migrations applied successfully.');
+      const appliedSet = new Set(bootstrap.applied.map((migration) => migration.name));
+      const pending = migrations.filter((migration) => !appliedSet.has(migration.name));
+
+      if (pending.length === 0) {
+        console.log(`All ${migrations.length} migration(s) already applied. Nothing to do.`);
+        return;
+      }
+
+      console.log(
+        `Total: ${migrations.length} | Applied: ${appliedSet.size} | Pending: ${pending.length}\n`
+      );
+
+      for (const migration of pending) {
+        console.log(`Applying: ${migration.name}...`);
+        try {
+          await client.query('BEGIN');
+          await client.query(migration.sql);
+          await client.query(
+            'INSERT INTO public._migrations (name, checksum) VALUES ($1, $2)',
+            [migration.name, migration.checksum]
+          );
+          await client.query('COMMIT');
+          console.log(`  ✓ ${migration.name} applied successfully`);
+        } catch (error: any) {
+          await client.query('ROLLBACK');
+          throw new Error(`${migration.name} failed: ${error.message}`);
+        }
+      }
+
+      console.log('\n✓ All pending migrations applied successfully.');
+    });
   } finally {
     await client.end();
   }
 }
 
-main();
+main().catch((error) => {
+  console.error(`✗ ${error instanceof Error ? error.message : String(error)}`);
+  process.exitCode = 1;
+});

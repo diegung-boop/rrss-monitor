@@ -21,6 +21,12 @@ const EnvSchema = z.object({
 
   // Public base URL of this deployment, used to build the Apify webhook callback URL.
   APP_BASE_URL: z.string().url().optional(),
+
+  // Internal collection worker. Vercel sends CRON_SECRET as a Bearer token;
+  // Supabase Cron can call the same endpoint with the same header.
+  CRON_SECRET: z.string().min(16).optional(),
+  COLLECTION_WORKER_BATCH_SIZE: z.coerce.number().int().min(1).max(20).optional(),
+  COLLECTION_WORKER_MAX_RUN_MS: z.coerce.number().int().min(1_000).max(300_000).optional(),
 });
 
 export type Env = z.infer<typeof EnvSchema>;

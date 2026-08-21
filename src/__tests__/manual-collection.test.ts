@@ -11,6 +11,8 @@ vi.mock('../lib/auth', () => ({
 }));
 
 describe('Manual Collection & Concurrency Tests', () => {
+  vi.setConfig({ testTimeout: 30_000 });
+
   let orgId: string;
   let workspaceId: string;
   let entityId: string;

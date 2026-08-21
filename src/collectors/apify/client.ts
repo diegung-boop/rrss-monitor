@@ -13,6 +13,7 @@ import type {
   CollectionStatus,
   StartRunResult,
 } from '../types';
+import { ProviderError, normalizeDispatchError } from '../../domain/provider-errors';
 
 // Map Apify run statuses to our generic status
 const STATUS_MAP: Record<string, CollectionStatus> = {
@@ -135,7 +136,7 @@ export class ApifyCollector implements CollectorProvider {
    * Build the ad-hoc webhook definition so Apify calls us back on run completion.
    * Required for the async startRun flow — without it, dispatched jobs never leave 'dispatched'.
    */
-  private buildWebhooks(jobId?: string) {
+  private buildWebhooks(attemptId?: string) {
     if (!this.appBaseUrl || !this.webhookSecret) {
       throw new Error(
         'Cannot dispatch an async Apify run without webhook configuration. Set APP_BASE_URL and APIFY_WEBHOOK_SECRET (or pass appBaseUrl/webhookSecret options).'
@@ -147,15 +148,29 @@ export class ApifyCollector implements CollectorProvider {
         eventTypes: WEBHOOK_EVENT_TYPES,
         requestUrl: `${this.appBaseUrl.replace(/\/$/, '')}/api/webhooks/apify`,
         headersTemplate: JSON.stringify({ 'x-webhook-secret': this.webhookSecret }),
-        ...(jobId ? { idempotencyKey: jobId } : {}),
+        ...(attemptId ? { idempotencyKey: attemptId } : {}),
       },
     ];
   }
 
   async startRun(request: CollectionRequest): Promise<StartRunResult> {
-    const actorId = this.getActorId(request.sourceType);
-    const input = this.buildInput(request);
-    const webhooks = this.buildWebhooks(request.jobId);
+    let actorId: string;
+    let input: Record<string, unknown>;
+    let webhooks: ReturnType<ApifyCollector['buildWebhooks']>;
+
+    try {
+      actorId = this.getActorId(request.sourceType);
+      input = this.buildInput(request);
+      webhooks = this.buildWebhooks(request.attemptId);
+    } catch (error) {
+      throw new ProviderError(error instanceof Error ? error.message : String(error), {
+        code: 'dispatch_configuration_invalid',
+        retryable: false,
+        stage: 'dispatch',
+        dispatchOutcome: 'not_created',
+        cause: error,
+      });
+    }
 
     logger.info('apify.run.starting', {
       provider: this.provider,
@@ -164,10 +179,24 @@ export class ApifyCollector implements CollectorProvider {
       actorId,
     });
 
-    const run = await this.client.actor(actorId).call(input, {
-      waitSecs: 0,  // Don't wait — return immediately
-      webhooks,
-    });
+    let run;
+    try {
+      run = await this.client.actor(actorId).call(input, {
+        waitSecs: 0,  // Don't wait — return immediately
+        webhooks,
+      });
+    } catch (error) {
+      throw normalizeDispatchError(error);
+    }
+
+    if (!run?.id) {
+      throw new ProviderError('Provider accepted dispatch but returned no run ID', {
+        code: 'dispatch_response_missing_run_id',
+        retryable: false,
+        stage: 'dispatch',
+        dispatchOutcome: 'created',
+      });
+    }
 
     logger.info('apify.run.started', {
       provider: this.provider,

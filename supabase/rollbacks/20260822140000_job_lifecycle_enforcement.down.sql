@@ -1,0 +1,2 @@
+ALTER TABLE collection_job_attempts
+  DROP CONSTRAINT IF EXISTS collection_job_attempts_provider_required_check;

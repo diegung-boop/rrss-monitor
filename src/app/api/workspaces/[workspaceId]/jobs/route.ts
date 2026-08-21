@@ -138,7 +138,8 @@ export async function GET(
     const sql = `
       SELECT j.id, j.job_type, j.status, j.target_identifier, j.source_id, j.provider,
              j.retry_count, j.max_retries, j.error_message,
-             j.created_at, j.started_at, j.completed_at, j.result_summary
+             j.created_at, j.started_at, j.completed_at, j.next_attempt_at,
+             j.terminal_reason_code, j.result_summary
       FROM collection_jobs j
       WHERE ${conditions.join(' AND ')}
       ORDER BY j.created_at DESC, j.id DESC
@@ -149,6 +150,35 @@ export async function GET(
     const rows = jobsRes.rows;
     const hasMore = rows.length > limit;
     const pageRows = hasMore ? rows.slice(0, limit) : rows;
+
+    const jobIds = pageRows.map((row) => row.id);
+    const currentAttemptMap = new Map<string, any>();
+    if (jobIds.length > 0) {
+      const attemptsRes = await query<any>(`
+        SELECT DISTINCT ON (attempt.collection_job_id)
+               attempt.collection_job_id,
+               attempt.id,
+               attempt.attempt_number,
+               attempt.status,
+               attempt.provider,
+               attempt.provider_run_id,
+               attempt.provider_status,
+               attempt.processing_stage,
+               attempt.processing_retry_count,
+               attempt.next_action_at,
+               attempt.failure_stage,
+               attempt.failure_code,
+               attempt.retryable,
+               attempt.created_at,
+               count(*) OVER (PARTITION BY attempt.collection_job_id)::int AS attempt_count
+        FROM collection_job_attempts attempt
+        WHERE attempt.collection_job_id = ANY($1::uuid[])
+        ORDER BY attempt.collection_job_id, attempt.attempt_number DESC
+      `, [jobIds]);
+      for (const attempt of attemptsRes.rows) {
+        currentAttemptMap.set(attempt.collection_job_id, attempt);
+      }
+    }
 
     // Resolve source display info + monitored-entity links for the page, in bulk (no N+1).
     const sourceIds = Array.from(new Set(pageRows.map((r) => r.source_id).filter(Boolean)));
@@ -177,6 +207,7 @@ export async function GET(
     const items = pageRows.map((r) => {
       const { duration_ms, elapsed_ms } = computeDuration(r.started_at, r.completed_at);
       const summary = r.result_summary;
+      const currentAttempt = currentAttemptMap.get(r.id) ?? null;
       return {
         id: r.id,
         job_type: r.job_type,
@@ -186,6 +217,32 @@ export async function GET(
         provider: r.provider,
         retry_count: r.retry_count,
         max_retries: r.max_retries,
+        retry_budget: {
+          used: r.retry_count,
+          remaining: Math.max(0, r.max_retries - r.retry_count),
+          additional_retries: r.max_retries,
+          maximum_attempts: r.max_retries + 1,
+        },
+        next_attempt_at: r.next_attempt_at,
+        terminal_reason_code: r.terminal_reason_code,
+        attempt_count: currentAttempt?.attempt_count ?? 0,
+        current_attempt: currentAttempt
+          ? {
+              id: currentAttempt.id,
+              attempt_number: currentAttempt.attempt_number,
+              status: currentAttempt.status,
+              provider: currentAttempt.provider,
+              provider_run_id: currentAttempt.provider_run_id,
+              provider_status: currentAttempt.provider_status,
+              processing_stage: currentAttempt.processing_stage,
+              processing_retry_count: currentAttempt.processing_retry_count,
+              next_action_at: currentAttempt.next_action_at,
+              failure_stage: currentAttempt.failure_stage,
+              failure_code: currentAttempt.failure_code,
+              retryable: currentAttempt.retryable,
+              created_at: currentAttempt.created_at,
+            }
+          : null,
         error_message_preview: truncate(r.error_message, ERROR_PREVIEW_MAX_LEN),
         created_at: r.created_at,
         started_at: r.started_at,

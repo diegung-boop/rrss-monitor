@@ -1,0 +1,4 @@
+-- Safe rollback deliberately does not disable RLS on pre-existing tables:
+-- the audited environment already had RLS before M7-A, so doing so would weaken
+-- security state that this migration did not originate. New tables are removed
+-- by the foundation rollback after dependent objects have been rolled back.

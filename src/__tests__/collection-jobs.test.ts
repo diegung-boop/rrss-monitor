@@ -40,7 +40,7 @@ describe('Collection Jobs', () => {
   let job2Id: string; // failed, with error_message
   let job3Id: string; // pending, retry_count=2 (the "stuck" case), no started_at
   let job4Id: string; // dispatched, started_at set, no completed_at (elapsed)
-  let job5Id: string; // completed, target with no matching entity link
+  let job5Id: string; // partial, target with no matching entity link
   let job6Id: string; // different provider
 
   let otherOrgId: string;
@@ -84,8 +84,8 @@ describe('Collection Jobs', () => {
     job2Id = j2.rows[0].id;
 
     const j3 = await query(
-      `INSERT INTO collection_jobs (workspace_id, source_id, job_type, status, target_identifier, error_message, retry_count, max_retries, created_at)
-       VALUES ($1, $2, 'posts', 'pending', 'nasa', 'Attempt 1 failed: Rate limit exceeded (429)', 2, 3, NOW() - INTERVAL '8 days')
+      `INSERT INTO collection_jobs (workspace_id, source_id, job_type, status, target_identifier, provider, error_message, retry_count, max_retries, next_attempt_at, created_at)
+       VALUES ($1, $2, 'posts', 'pending', 'nasa', 'apify', 'Attempt 2 failed: Rate limit exceeded (429)', 2, 3, NOW() + INTERVAL '5 minutes', NOW() - INTERVAL '8 days')
        RETURNING id`,
       [workspaceId, sourceId]
     );
@@ -93,7 +93,7 @@ describe('Collection Jobs', () => {
 
     const j4 = await query(
       `INSERT INTO collection_jobs (workspace_id, source_id, job_type, status, target_identifier, provider, provider_run_id, retry_count, max_retries, started_at, created_at)
-       VALUES ($1, $2, 'posts', 'dispatched', 'nasa', 'apify', 'run_xyz789', 0, 3, NOW() - INTERVAL '2 minutes', NOW() - INTERVAL '7 days')
+       VALUES ($1, $2, 'posts', 'dispatched', 'nasa_dispatched', 'apify', 'run_xyz789', 0, 3, NOW() - INTERVAL '2 minutes', NOW() - INTERVAL '7 days')
        RETURNING id`,
       [workspaceId, sourceId]
     );
@@ -101,7 +101,7 @@ describe('Collection Jobs', () => {
 
     const j5 = await query(
       `INSERT INTO collection_jobs (workspace_id, source_id, job_type, status, target_identifier, provider, retry_count, max_retries, started_at, completed_at, created_at)
-       VALUES ($1, $2, 'posts', 'completed', 'spacex_unlinked', 'apify', 0, 3, NOW() - INTERVAL '30 minutes', NOW() - INTERVAL '25 minutes', NOW() - INTERVAL '6 days')
+       VALUES ($1, $2, 'posts', 'partial', 'spacex_unlinked', 'apify', 0, 3, NOW() - INTERVAL '30 minutes', NOW() - INTERVAL '25 minutes', NOW() - INTERVAL '6 days')
        RETURNING id`,
       [workspaceId, sourceId]
     );
@@ -114,6 +114,59 @@ describe('Collection Jobs', () => {
       [workspaceId, sourceId]
     );
     job6Id = j6.rows[0].id;
+
+    const attempts = await query<{ id: string; collection_job_id: string; attempt_number: number }>(`
+      INSERT INTO collection_job_attempts (
+        collection_job_id, attempt_number, status, provider, provider_run_id,
+        provider_status, processing_stage, processing_retry_count,
+        dispatch_started_at, dispatched_at, processing_started_at, completed_at,
+        failure_stage, failure_code, error_message, retryable
+      ) VALUES
+        ($1, 1, 'succeeded', 'apify', 'run_abc123', 'SUCCEEDED', 'completed', 0,
+          now() - interval '10 minutes', now() - interval '9 minutes', now() - interval '6 minutes', now() - interval '5 minutes',
+          NULL, NULL, NULL, NULL),
+        ($2, 1, 'failed', 'apify', NULL, NULL, NULL, 0,
+          now() - interval '20 minutes', NULL, NULL, now() - interval '19 minutes',
+          'dispatch', 'profile_not_found', 'Instagram Profile not found (404)', false),
+        ($3, 1, 'failed', 'apify', NULL, NULL, NULL, 0,
+          now() - interval '8 days', NULL, NULL, now() - interval '8 days' + interval '1 minute',
+          'dispatch', 'provider_rate_limited', 'Rate limit exceeded (429)', true),
+        ($3, 2, 'failed', 'apify', NULL, NULL, NULL, 0,
+          now() - interval '7 days', NULL, NULL, now() - interval '7 days' + interval '1 minute',
+          'dispatch', 'provider_rate_limited', 'Rate limit exceeded (429)', true),
+        ($4, 1, 'dispatched', 'apify', 'run_xyz789', 'RUNNING', NULL, 0,
+          now() - interval '2 minutes', now() - interval '2 minutes', NULL, NULL,
+          NULL, NULL, NULL, NULL),
+        ($5, 1, 'partial', 'apify', 'run_spacex_unlinked', 'SUCCEEDED', 'completed', 0,
+          now() - interval '30 minutes', now() - interval '29 minutes', now() - interval '26 minutes', now() - interval '25 minutes',
+          NULL, NULL, NULL, NULL),
+        ($6, 1, 'succeeded', 'custom_provider', 'run_custom_nasa', 'SUCCEEDED', 'completed', 0,
+          now() - interval '40 minutes', now() - interval '39 minutes', now() - interval '36 minutes', now() - interval '35 minutes',
+          NULL, NULL, NULL, NULL)
+      RETURNING id, collection_job_id, attempt_number
+    `, [job1Id, job2Id, job3Id, job4Id, job5Id, job6Id]);
+
+    const job1Attempt = attempts.rows.find((row) => row.collection_job_id === job1Id)!;
+    const job3Attempt2 = attempts.rows.find((row) => (
+      row.collection_job_id === job3Id && row.attempt_number === 2
+    ))!;
+    await query(`
+      INSERT INTO collection_job_events (
+        collection_job_id, attempt_id, event_type, event_key, stage,
+        from_status, to_status, details, created_at
+      ) VALUES
+        ($1, $2, 'attempt.dispatch_claimed', $3, 'dispatch', 'pending', 'dispatching', '{"attemptNumber":1}'::jsonb, now() - interval '10 minutes'),
+        ($1, $2, 'attempt.completed', $4, 'processing', 'processing', 'succeeded', '{"rawProcessed":10}'::jsonb, now() - interval '5 minutes'),
+        ($5, $6, 'attempt.retry_scheduled', $7, 'dispatch', 'dispatching', 'pending', '{"retryable":true}'::jsonb, now() - interval '7 days' + interval '1 minute')
+    `, [
+      job1Id,
+      job1Attempt.id,
+      `test-job:${job1Id}:claimed`,
+      `test-job:${job1Id}:completed`,
+      job3Id,
+      job3Attempt2.id,
+      `test-job:${job3Id}:retry`,
+    ]);
 
     const otherOrgRes = await query("INSERT INTO organizations (name, slug) VALUES ('Jobs Other Org', 'jobs-other-org') RETURNING id");
     otherOrgId = otherOrgRes.rows[0].id;
@@ -219,6 +272,20 @@ describe('Collection Jobs', () => {
       expect(item.elapsed_ms).toBeNull();
       expect(item.retry_count).toBe(2);
       expect(item.max_retries).toBe(3);
+      expect(item.retry_budget).toEqual({
+        used: 2,
+        remaining: 1,
+        additional_retries: 3,
+        maximum_attempts: 4,
+      });
+      expect(item.attempt_count).toBe(2);
+      expect(item.current_attempt).toEqual(expect.objectContaining({
+        attempt_number: 2,
+        status: 'failed',
+        provider: 'apify',
+        failure_code: 'provider_rate_limited',
+      }));
+      expect(new Date(item.next_attempt_at).getTime()).toBeGreaterThan(Date.now());
     });
 
     it('resolves the monitored entity when the target matches an active entity_source_link', async () => {
@@ -247,10 +314,10 @@ describe('Collection Jobs', () => {
     it('returns only distinct values actually present in this workspace', async () => {
       const { response, body } = await callFilters(workspaceId);
       expect(response.status).toBe(200);
-      expect(body.statuses.sort()).toEqual(['completed', 'dispatched', 'failed', 'pending'].sort());
+      expect(body.statuses.sort()).toEqual(['completed', 'dispatched', 'failed', 'partial', 'pending'].sort());
       expect(body.sources.map((s: any) => s.type)).toEqual(['instagram']);
       expect(body.providers.sort()).toEqual(['apify', 'custom_provider'].sort());
-      expect(body.targets.sort()).toEqual(['nasa', 'spacex_unlinked'].sort());
+      expect(body.targets.sort()).toEqual(['nasa', 'nasa_dispatched', 'spacex_unlinked'].sort());
     });
   });
 
@@ -260,7 +327,7 @@ describe('Collection Jobs', () => {
       expect(response.status).toBe(404);
     });
 
-    it('returns the full job with source, entity, result_summary, and duration', async () => {
+    it('returns the full job with source, entity, attempts, events, result_summary, and duration', async () => {
       const { response, body } = await callJobDetail(workspaceId, job1Id);
       expect(response.status).toBe(200);
       expect(body.job.id).toBe(job1Id);
@@ -271,16 +338,42 @@ describe('Collection Jobs', () => {
       );
       expect(body.job.duration_ms).toBeGreaterThan(0);
       expect(body.job.elapsed_ms).toBeNull();
+      expect(body.job.attempt_count).toBe(1);
+      expect(body.job.current_attempt).toEqual(expect.objectContaining({
+        attempt_number: 1,
+        status: 'succeeded',
+        provider_run_id: 'run_abc123',
+        processing_stage: 'completed',
+      }));
+      expect(body.job.attempts).toHaveLength(1);
+      expect(body.job.events.map((event: any) => event.event_type)).toEqual([
+        'attempt.dispatch_claimed',
+        'attempt.completed',
+      ]);
+      expect(body.job.retry_budget).toEqual({
+        used: 0,
+        remaining: 3,
+        additional_retries: 3,
+        maximum_attempts: 4,
+      });
     });
 
-    it('exposes the full error_message and retry info for a stuck pending job', async () => {
+    it('exposes the full error_message, next retry, attempt history, and retry budget for pending work', async () => {
       const { body } = await callJobDetail(workspaceId, job3Id);
       expect(body.job.status).toBe('pending');
       expect(body.job.retry_count).toBe(2);
       expect(body.job.max_retries).toBe(3);
-      expect(body.job.error_message).toBe('Attempt 1 failed: Rate limit exceeded (429)');
+      expect(body.job.error_message).toBe('Attempt 2 failed: Rate limit exceeded (429)');
       expect(body.job.duration_ms).toBeNull();
       expect(body.job.elapsed_ms).toBeNull();
+      expect(body.job.attempts.map((attempt: any) => attempt.attempt_number)).toEqual([2, 1]);
+      expect(body.job.current_attempt.failure_code).toBe('provider_rate_limited');
+      expect(body.job.events[0]).toEqual(expect.objectContaining({
+        event_type: 'attempt.retry_scheduled',
+        attempt_id: body.job.current_attempt.id,
+      }));
+      expect(body.job.retry_budget.remaining).toBe(1);
+      expect(new Date(body.job.next_attempt_at).getTime()).toBeGreaterThan(Date.now());
     });
   });
 });

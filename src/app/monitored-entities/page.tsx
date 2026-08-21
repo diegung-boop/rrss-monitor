@@ -1,23 +1,23 @@
 'use client';
 
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useWorkspace } from '../../context/workspace-context';
-import { 
-  Users, 
-  Rss, 
-  Plus, 
-  Edit, 
-  Trash2, 
-  Play, 
-  CheckCircle, 
-  AlertTriangle, 
-  Clock, 
-  Loader2, 
-  Activity, 
-  X, 
-  ExternalLink,
-  RefreshCw
+import {
+  Users,
+  Plus,
+  Edit,
+  Trash2,
+  Play,
+  AlertTriangle,
+  Loader2,
+  X,
+  RefreshCw,
 } from 'lucide-react';
+import {
+  createWorkspaceJobPoller,
+  type PollingJobReference,
+  type WorkspaceJobPoller,
+} from '../../lib/workspace-job-poller';
 
 interface SourceLink {
   id: string;
@@ -52,6 +52,9 @@ export default function MonitoredEntitiesPage() {
   const [entities, setEntities] = useState<MonitoredEntity[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [pollingLimitReached, setPollingLimitReached] = useState(false);
+  const pollerRef = useRef<WorkspaceJobPoller | null>(null);
+  const loadedWorkspaceRef = useRef<string | null>(null);
 
   // Form State
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -66,103 +69,92 @@ export default function MonitoredEntitiesPage() {
   const [formSubmitting, setFormSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
-  // Active Job Polling Registry
-  // Tracks active jobIds we are currently polling: { [jobId]: sourceLinkId }
-  const [activePolls, setActivePolls] = useState<Record<string, { entityId: string; linkId: string }>>({});
-
-  const fetchEntities = async (workspaceId: string) => {
+  const fetchEntities = useCallback(async (
+    workspaceId: string,
+    options: { signal?: AbortSignal; background?: boolean } = {}
+  ) => {
     try {
-      setLoading(true);
+      if (!options.background) setLoading(true);
       setError(null);
-      const res = await fetch(`/api/workspaces/${workspaceId}/monitored-entities`);
+      const res = await fetch(`/api/workspaces/${workspaceId}/monitored-entities`, {
+        signal: options.signal,
+      });
       if (!res.ok) {
         throw new Error('Failed to retrieve monitored entities.');
       }
       const data = await res.json();
+      loadedWorkspaceRef.current = workspaceId;
       setEntities(data.entities || []);
-      
-      // Auto-register any active/processing jobs returned by the server
-      registerExistingActiveJobs(data.entities || [], workspaceId);
     } catch (err: any) {
+      if (err?.name === 'AbortError') return;
       console.error(err);
       setError(err.message || 'An error occurred while loading entities.');
     } finally {
-      setLoading(false);
+      if (!options.background && !options.signal?.aborted) setLoading(false);
     }
-  };
-
-  const registerExistingActiveJobs = (entityList: MonitoredEntity[], workspaceId: string) => {
-    entityList.forEach(entity => {
-      entity.source_links.forEach(link => {
-        const job = link.last_job;
-        if (job && ['pending', 'dispatched', 'running', 'processing'].includes(job.status)) {
-          // Add to active polls
-          setActivePolls(prev => ({
-            ...prev,
-            [job.id]: { entityId: entity.id, linkId: link.id }
-          }));
-          pollJobStatus(workspaceId, job.id, entity.id, link.id);
-        }
-      });
-    });
-  };
+  }, []);
 
   useEffect(() => {
-    if (currentWorkspace?.id) {
-      fetchEntities(currentWorkspace.id);
+    const workspaceId = currentWorkspace?.id;
+    pollerRef.current?.stop();
+    pollerRef.current = null;
+    loadedWorkspaceRef.current = null;
+    setEntities([]);
+    setPollingLimitReached(false);
+    if (!workspaceId) {
+      setLoading(false);
+      return;
     }
-  }, [currentWorkspace?.id]);
 
-  // Poll job status until it reaches a terminal state
-  const pollJobStatus = (workspaceId: string, jobId: string, entityId: string, linkId: string) => {
-    const interval = setInterval(async () => {
-      try {
-        const res = await fetch(`/api/workspaces/${workspaceId}/jobs/${jobId}`);
-        if (!res.ok) {
-          clearInterval(interval);
-          removeActivePoll(jobId);
-          return;
-        }
-        
+    const initialLoad = new AbortController();
+    const poller = createWorkspaceJobPoller({
+      workspaceId,
+      fetchJob: async (activeWorkspaceId, jobId, signal) => {
+        const res = await fetch(`/api/workspaces/${activeWorkspaceId}/jobs/${jobId}`, { signal });
+        if (!res.ok) throw new Error(`Job polling failed with status ${res.status}`);
         const data = await res.json();
-        const status = data.job?.status;
-
-        // Update entity job status in local state
-        setEntities(prev => prev.map(entity => {
-          if (entity.id !== entityId) return entity;
+        return data.job;
+      },
+      onJobUpdate: (reference, job) => {
+        setEntities((previous) => previous.map((entity) => {
+          if (entity.id !== reference.entityId) return entity;
           return {
             ...entity,
-            source_links: entity.source_links.map(link => {
-              if (link.id !== linkId) return link;
-              return {
-                ...link,
-                last_job: data.job
-              };
-            })
+            source_links: entity.source_links.map((link) => (
+              link.id === reference.linkId ? { ...link, last_job: job as SourceLink['last_job'] } : link
+            )),
           };
         }));
-
-        if (['completed', 'failed', 'partial'].includes(status)) {
-          clearInterval(interval);
-          removeActivePoll(jobId);
-          // Trigger reload of main list to refresh actor linkings or counts
-          fetchEntities(workspaceId);
-        }
-      } catch (err) {
-        console.error('Error polling job status:', err);
-        clearInterval(interval);
-        removeActivePoll(jobId);
-      }
-    }, 3000);
-  };
-
-  const removeActivePoll = (jobId: string) => {
-    setActivePolls(prev => {
-      const copy = { ...prev };
-      delete copy[jobId];
-      return copy;
+      },
+      onPollError: (reference, pollError) => {
+        console.error(`Error polling job ${reference.jobId}:`, pollError);
+      },
+      onLimitReached: () => setPollingLimitReached(true),
     });
-  };
+    pollerRef.current = poller;
+    void fetchEntities(workspaceId, { signal: initialLoad.signal });
+
+    return () => {
+      initialLoad.abort();
+      poller.stop();
+      if (pollerRef.current === poller) pollerRef.current = null;
+    };
+  }, [currentWorkspace?.id, fetchEntities]);
+
+  useEffect(() => {
+    if (!currentWorkspace?.id || loadedWorkspaceRef.current !== currentWorkspace.id) return;
+    const activeJobs: PollingJobReference[] = [];
+    for (const entity of entities) {
+      for (const link of entity.source_links) {
+        const job = link.last_job;
+        if (job && ['pending', 'dispatching', 'dispatched', 'running', 'processing'].includes(job.status)) {
+          activeJobs.push({ jobId: job.id, entityId: entity.id, linkId: link.id });
+        }
+      }
+    }
+    if (activeJobs.length === 0) setPollingLimitReached(false);
+    pollerRef.current?.replaceJobs(activeJobs);
+  }, [currentWorkspace?.id, entities]);
 
   const handleOpenCreateModal = () => {
     setEditingEntity(null);
@@ -315,14 +307,6 @@ export default function MonitoredEntitiesPage() {
         };
       }));
 
-      // Register job for active polling
-      setActivePolls(prev => ({
-        ...prev,
-        [jobId]: { entityId, linkId }
-      }));
-
-      pollJobStatus(currentWorkspace.id, jobId, entityId, linkId);
-
     } catch (err: any) {
       alert(err.message);
     }
@@ -371,6 +355,24 @@ export default function MonitoredEntitiesPage() {
         </button>
       </div>
 
+      {pollingLimitReached && (
+        <div className="polling-limit-banner" role="status">
+          <div>
+            <strong>Live status updates paused</strong>
+            <span>The foreground polling limit was reached. Background job execution continues normally.</span>
+          </div>
+          <button
+            className="btn btn-secondary"
+            onClick={() => {
+              setPollingLimitReached(false);
+              pollerRef.current?.restart();
+            }}
+          >
+            <RefreshCw size={14} /> Resume updates
+          </button>
+        </div>
+      )}
+
       {/* Main Table/List */}
       {entities.length === 0 ? (
         <div className="placeholder-container border-dashed">
@@ -401,7 +403,7 @@ export default function MonitoredEntitiesPage() {
                 {entities.map((entity) => {
                   const instagramLink = entity.source_links.find(l => l.platform_identifier !== '');
                   const lastJob = instagramLink?.last_job;
-                  const isJobActive = lastJob && ['pending', 'dispatched', 'running', 'processing'].includes(lastJob.status);
+                  const isJobActive = lastJob && ['pending', 'dispatching', 'dispatched', 'running', 'processing'].includes(lastJob.status);
 
                   return (
                     <tr key={entity.id} className={!entity.is_active ? 'row-deactivated' : ''}>

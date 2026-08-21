@@ -18,8 +18,8 @@ export interface CollectionRequest {
   /** What to collect: 'posts', 'profile', 'comments', 'full' */
   jobType: string;
 
-  /** Our internal collection_jobs.id, used as a webhook idempotency key by providers that support it. */
-  jobId?: string;
+  /** Immutable attempt ID, used as the provider webhook idempotency key. */
+  attemptId?: string;
 
   /** Provider-agnostic parameters */
   params?: {
