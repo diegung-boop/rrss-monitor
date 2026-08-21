@@ -1,6 +1,6 @@
 # PROJECT_HANDOFF.md
 
-> Documento gerado a partir do código real e de validações efetivamente executadas, corrigido após auditoria preparatória pós-M6 e atualizado até o M7-E Product/UI em 2026-08-21. `main` contém o baseline aprovado até o Product M6 e o M7 está sendo desenvolvido na branch `m7-job-lifecycle-reliability`. Não existem `task.md` ou `implementation_plan.md`. Se algo aqui divergir do código, **o código vence**.
+> Documento gerado a partir do código real e de validações efetivamente executadas, corrigido após auditoria preparatória pós-M6 e atualizado até o Product Validation Fix de autenticação em 2026-08-21. `main` já contém o merge aprovado do M7; a correção de autenticação está isolada na branch `fix/product-validation-auth`. Não existem `task.md` ou `implementation_plan.md`. Se algo aqui divergir do código, **o código vence**.
 >
 > **Regra de leitura:** as seções marcadas como **comportamento atual confirmado** descrevem exclusivamente o que já existe. Seções marcadas como **arquitetura desejada/futura** são propostas ainda não implementadas e não autorizam o início automático de um milestone.
 
@@ -12,7 +12,7 @@ Estamos construindo uma plataforma **source-agnostic de Social & Media Intellige
 
 **Stack atual:**
 - Next.js (App Router, Turbopack) + React + TypeScript
-- Supabase (Postgres) via `pg` direto (`DATABASE_URL`) — não via Supabase client para dados, só para Auth
+- Supabase (Postgres) via `pg` direto (`DATABASE_URL`) — não via Supabase client para dados; Auth usa `@supabase/supabase-js` + `@supabase/ssr`
 - Apify (provider de coleta atual)
 - Vercel (deploy alvo)
 - Vitest (suíte de testes, ambiente Node — sem `jsdom`/`@testing-library`)
@@ -45,7 +45,7 @@ Aplicadas via `npx tsx scripts/apply-migrations.ts` (runner próprio, tabela `_m
 ### Tabelas e relações
 
 - **`organizations`** (`id, name, slug`) — tenant raiz.
-- **`organization_memberships`** (`id, organization_id, user_id, role`) — liga `auth.users` (Supabase Auth) a uma organização. `UNIQUE(organization_id, user_id)`. É a base de toda autorização por workspace.
+- **`organization_memberships`** (`id, organization_id, user_id, role`) — liga logicamente `auth.users` (Supabase Auth) a uma organização. `user_id` é UUID sem FK formal para `auth.users`; `UNIQUE(organization_id, user_id)`. É a base de toda autorização por workspace.
 - **`workspaces`** (`id, organization_id, name, slug`) — `UNIQUE(organization_id, slug)`.
 - **`sources`** (`id, workspace_id, type, name, config, is_active`) — `UNIQUE(workspace_id, type)`. Hoje só `type='instagram'` é produzido pelo app, mas o campo é texto livre (sem CHECK) — testes já usam tipos arbitrários como `mock_overview` sem problema.
 - **`monitored_entities`** (`id, workspace_id, entity_type, name, description, metadata, is_active`) — a entidade do mundo real (ex.: "NASA").
@@ -126,7 +126,7 @@ Monitored Entity → Entity Source Link → Collection Job → CollectorProvider
 `organizations` → `metric_snapshots` (schema completo), `CollectorProvider`/`ApifyCollector`, schemas Zod (`src/connectors/instagram/schemas.ts`), RAW ingestion idempotente para `external_id` não nulo, upsert normalizado idempotente, resolução de actor/content/interaction, metric snapshots change-only, advisory locks, orquestração de job, retries classificados (retryable vs fatal), webhook idempotente no caminho de sucesso (lógica **e** rota HTTP — a rota foi um gap fechado no M3), logs estruturados via `src/lib/logger.ts` (console/runtime, não persistente). As limitações de failure/retry, RAW e processamento parcial estão documentadas nas seções 3 e 7. **Divergência conhecida**: "correlation IDs" citados em handoffs anteriores não existem como conceito — usa-se `jobId` como contexto de log.
 
 ### Product M1 — Application Shell
-Layout/sidebar/header (`src/app/layout-shell.tsx`), `WorkspaceProvider` (`src/context/workspace-context.tsx`), Supabase Auth verificado no backend (`getUserFromRequest`), `checkWorkspaceAuthorization(userId, workspaceId)` (`src/lib/auth.ts`) usado em toda rota. `service_role` key declarada no schema de env mas **nunca instanciada em nenhum código** (dead config, não é risco de segurança). **Não existe tela de login** — nenhuma foi construída em nenhum milestone.
+Layout/sidebar/header (`src/app/layout-shell.tsx`), `WorkspaceProvider` (`src/context/workspace-context.tsx`), Supabase Auth verificado no backend (`getUserFromRequest`), `checkWorkspaceAuthorization(userId, workspaceId)` (`src/lib/auth.ts`) usado em toda rota. A experiência de login/logout e persistência de sessão, ausente no M1, foi adicionada posteriormente pelo Product Validation Fix descrito abaixo.
 
 ### Product M2 — Overview (`src/app/api/workspaces/[workspaceId]/overview/route.ts`)
 Entidades/sources ativas, conteúdo 24h vs janela anterior, jobs recentes, crescimento de seguidores 7d, `topEngagementContent`. Decisões explícitas:
@@ -139,13 +139,13 @@ CRUD completo (`src/app/api/workspaces/[workspaceId]/monitored-entities/`), norm
 
 **Polling após M7-E:** `pending|dispatching|dispatched|running|processing` são tratados como ativos por um único controlador por workspace. O controlador usa `setTimeout` somente depois de a rodada anterior terminar, nunca sobrepõe requests, aborta e remove listeners/timers em unmount ou troca de workspace, pausa com a página oculta e limita o polling a 100 ciclos em foreground (aproximadamente 5 minutos no intervalo padrão de 3 segundos). O usuário pode retomar explicitamente; a execução server-side continua independente da UI.
 
-### Product M4 — Unified Feed (`src/app/feed/page.tsx` + `.../feed/route.ts`)
+### Product M4 — Unified Feed (`src/app/(app)/feed/page.tsx` + `.../feed/route.ts`)
 Paginação cursor/keyset (`(chave, id) < (cursor.v, cursor.id)`), busca full-text via `to_tsvector('portuguese', body) @@ plainto_tsquery(...)` (índice GIN já existente, sem extensão nova), filtros (source/monitored entity/actor/tipo/período/busca), 3 ordenações (`recent`/`oldest`/`engagement`). **Achado crítico validado com `EXPLAIN ANALYZE` real**: `source_id = ANY($array)` — mesmo com 1 elemento — faz o Postgres descartar o índice composto e cair num Sort completo; a correção é despachar `source_id = $1` (escalar) quando há exatamente 1 source, caindo pra `ANY()` só com múltiplas. Resolução de monitored entity → actors via `LOWER(actors.platform_username) = entity_source_links.platform_identifier` (não via `actor_id`, que nunca é populado). Filtros só passaram a sincronizar com a URL no M5 (retrofit).
 
-### Product M5 — Content Detail (`src/app/feed/[contentId]/page.tsx`)
+### Product M5 — Content Detail (`src/app/(app)/feed/[contentId]/page.tsx`)
 Rota dedicada (não modal) + retrofit do Feed pra sincronizar filtros na URL via `router.replace`. Galeria de mídia completa (não só a 1ª), histórico de métricas via `MetricSnapshotRepository.findByEntity` reaproveitado, `hasSufficientHistory` (`points.length >= 2`) evita fabricar tendência com 0-1 pontos. Comentários paginados (`recent`/`top`, cursor/keyset), autor com fallback (`author_username`/`author_external_id` quando `actor_id` é nulo). Deep link funciona sem passar pelo Feed. `EXPLAIN ANALYZE` confirmou que `content_id` escalar (nunca `ANY()` aqui) usa os índices perfeitamente.
 
-### Product M6 — Collection Jobs (`src/app/collection-jobs/` + `.../jobs/`)
+### Product M6 — Collection Jobs (`src/app/(app)/collection-jobs/` + `.../jobs/`)
 Lista paginada (cursor/keyset por `created_at`, `workspace_id` sempre escalar — mais simples que o Feed, sem o dance de resolução de sources), filtros (status/source/provider/target/período), detalhe do job com `result_summary` estruturado, duração/elapsed calculados só com timestamps suficientes, `provider_run_id` como informação técnica secundária, `retry_count`/`max_retries` visíveis, resolução de monitored entity via `target_identifier ↔ entity_source_links.platform_identifier` (documentada como reflexo do estado **atual** do vínculo, não garantia histórica). O indicador provisório de ausência de redispatch que existia no M6 foi removido no M7-E.
 
 ### M7-A — Job Lifecycle Foundation
@@ -165,12 +165,19 @@ Worker Postgres-backed concluído com queues concorrentes `SKIP LOCKED`, recuper
 ### M7-E — Product/UI
 As APIs de leitura de jobs agora projetam attempt atual, contagem e histórico de attempts, retry budget com a semântica `max_retries = retries adicionais`, `next_attempt_at`, estágio de processamento, provider run por attempt e events cronológicos, sempre depois da autorização do workspace. A lista e o detalhe mostram `completed|partial|failed` separadamente, timeline auditável e `result_summary` v2 sem abandonar as chaves legadas. A Overview inclui `partial` no denominador da taxa de sucesso e o exibe separadamente. O aviso antigo de ausência de redispatch foi removido. O polling de Monitored Entities usa um único loop não sobreposto, cleanup/abort, pausa por visibilidade e limite em foreground.
 
+### Product Validation Fix — Authentication UX
+Login por email/senha e logout usam Supabase Auth por Server Actions e `@supabase/ssr`, sem client privilegiado nem service-role no browser. A sessão fica em cookies HttpOnly/SameSite=Lax (`Secure` em produção); `src/proxy.ts` revalida páginas com `getUser()`, atualiza cookies request/response e preserva headers privados de cache. Para `/api/workspaces`, o Proxy apenas inicializa/atualiza a sessão e nunca redireciona; a API revalida a identidade com `getUser()` e a autorização por workspace. O Proxy redireciona sessão ausente/inválida para `/login`, redireciona usuário autenticado em `/login` para `/overview`; Bearer e cookies legados permanecem compatíveis.
+
+Route Groups separam `src/app/(auth)/login` de `src/app/(app)`: somente `(app)/layout.tsx` monta `WorkspaceProvider + LayoutShell`; os grupos não alteram URLs. O `WorkspaceContext` distingue `loading|unauthenticated|authenticated_without_workspace|load_error|ready`, aborta requests obsoletos, expõe retry e redireciona 401 ao login. O shell exibe identidade real, logout e estados explícitos de erro/ausência de membership.
+
+**Provisionamento atual confirmado:** login não cria tenant nem membership. Acesso exige `auth.users.id → organization_memberships.user_id → organizations → workspaces`. O banco remoto terminou a validação com 1 organização, 1 workspace, **0 usuários Auth e 0 memberships**. Não existe signup/onboarding na UI; um usuário real deve ser provisionado administrativamente e receber membership explícita antes do uso permanente.
+
 ---
 
 ## 5. Testes (estado real, verificado nesta sessão)
 
-- **23 arquivos** de teste em `src/__tests__/`.
-- **158 testes**, todos passando após o M7-E.
+- **27 arquivos** de teste em `src/__tests__/`.
+- **176 testes**, todos passando após o Product Validation Fix de autenticação.
 - `npx tsc --noEmit` — limpo.
 - `npx next build` — limpo (Turbopack), todas as rotas compilam (ver seção 9 para lista completa).
 - Ambiente de teste é **Node puro** (sem `jsdom`/`@testing-library`) — toda a suíte testa rotas de API diretamente (`GET`/`POST` importadas e chamadas com `Request` real, contra banco Postgres real com seed/cleanup por teste). **Comportamento de frontend (sincronização de URL, cliques, navegação) não é coberto por teste automatizado** — só por validação manual em browser real (ver padrão na seção 10).
@@ -186,6 +193,8 @@ As APIs de leitura de jobs agora projetam attempt atual, contagem e histórico d
 **Validação M7-D em 2026-08-21:** testes específicos integrados M7-B/C/D em **5 arquivos e 26/26 testes**; suíte completa em **21/21 arquivos e 149/149 testes**. A cobertura nova prova workers concorrentes, scheduler + coleta manual concorrentes, retomada da mesma attempt após crash pré-provider, quarentena após crash pós-aceite, reconciliação `dispatched → running → completed`, stale processing lease, escopo cross-tenant e autenticação/erro do endpoint interno. `npx tsc --noEmit` e `npx next build` passaram. Os planos ao vivo de `EXPLAIN ANALYZE` foram sub-millisecond no banco remoto atual (2 jobs/2 attempts); o planner escolheu sequential scan pelo volume mínimo, e os três índices parciais de fila (`pending_eligible`, `expired_lease`, `next_action`) foram confirmados no catálogo.
 
 **Validação M7-E em 2026-08-21:** testes específicos de jobs, Overview, monitored entities, coleta manual, labels/métricas e polling em **6 arquivos e 40/40 testes**; suíte completa em **23/23 arquivos e 158/158 testes**. O controlador de polling tem cobertura para request lento sem overlap, cleanup com abort, pausa/retomada por visibilidade, limite em foreground e remoção de terminais incluindo `partial`. `npx tsc --noEmit`, `npx next build` e `git diff --check` passaram. A validação em Chrome real, com usuário/sessão Supabase e fixture temporários, confirmou visualmente lista, detalhe/timeline e Monitored Entities; o cleanup foi verificado com zero organizações e zero usuários de validação remanescentes.
+
+**Validação do Authentication UX em 2026-08-21:** baseline anterior confirmado em **23/23 arquivos e 158/158 testes**. Testes específicos de token/cookie SSR, actions de login/logout, redirects/refresh/rejeição server-side do Proxy, bootstrap da API e estados do WorkspaceContext passaram em **5 arquivos e 23/23 testes**; suíte completa em **27/27 arquivos e 176/176 testes**. `npx tsc --noEmit` e `npx next build` passaram. Chrome real confirmou `sem sessão → /login → login por senha → /overview/workspace → reload com sessão → /login autenticado redireciona /overview → logout → /login`, e `/api/workspaces` voltou a 401 após logout. O usuário e a membership temporários foram removidos; contagens finais remotas: 0/0.
 
 **Lacunas de cobertura confirmadas:** todos os cenários de lifecycle/replay/recovery solicitados até o M7-D têm teste automatizado de integração. A lógica pura do polling M7-E é testada, mas o projeto continua sem `jsdom`/testing-library, portanto composição visual, cliques e navegação são validados em browser real, não por teste DOM automatizado. `strictNullChecks` está explicitamente `false` em `tsconfig.json`, apesar de `null` versus `0` ser uma distinção importante do domínio.
 
@@ -232,7 +241,7 @@ Na tela de Monitored Entities, jobs ativos são consultados pelo controlador ún
 - **`entity_source_links.actor_id` nunca é populado** por nenhum código do projeto, apesar de existir na tabela com FK e um comentário na migration dizendo que seria preenchido após a primeira coleta. Todo o M4/M5/M6 resolve monitored entity ↔ actor/job via `platform_identifier`/`target_identifier` casados com `platform_username` (case-insensitive), não via essa FK.
 - **Associação por handle pode quebrar se o username mudar na plataforma** — `entity_source_links.platform_identifier` só é atualizado quando o usuário reedita a entidade; se a conta for renomeada na Instagram e uma nova coleta trouxer o novo `platform_username`, a resolução por match de string para de funcionar até o vínculo ser reeditado. Limitação pré-existente do modelo de vínculo, documentada, não corrigida.
 - **Relação histórica `collection_job → monitored_entity` não é garantida** — a resolução via `target_identifier ↔ platform_identifier` reflete o estado **atual** do vínculo. Se um handle for desvinculado de uma entidade e revinculado a outra depois, jobs antigos mostrariam a entidade errada. Não há como resolver isso de forma confiável sem um snapshot histórico do vínculo (que não existe).
-- **Não existe tela de login** — toda validação manual em browser nesta sessão precisou criar usuário/sessão real via Supabase Admin API (`service_role`) e injetar cookie `sb-access-token`, porque não há fluxo de sign-in construído em nenhum milestone.
+- **Não existe onboarding/signup na UI** — login autentica somente contas já existentes e não cria membership. Como o banco remoto está com zero usuários/memberships, o primeiro acesso permanente ainda exige provisionamento administrativo explícito; não associar automaticamente usuários ao único tenant existente.
 - **`result_summary` não distingue "criado" de "atualizado"** — só `rawReceived/rawCreated/rawSkipped/rawFailed` (camada RAW) e `actorsProcessed/contentsProcessed/interactionsProcessed` (totais, camada normalizada). Não fabricar uma métrica de "atualizado" que não existe no pipeline real.
 - **Pipeline não é source-agnostic de fato** — `dispatchJob` fixa Instagram; RAW detection e normalização importam o conector Instagram; coleta manual não verifica `sources.type`. Funciona hoje porque só existe Instagram; precisará de dispatch por source antes de habilitar uma segunda.
 - **`interactions.parent_interaction_id` sempre `null`** — não há dado real de threading; o Content Detail (M5) deliberadamente renderiza comentários como lista plana, não fabrica hierarquia.
@@ -244,21 +253,21 @@ Na tela de Monitored Entities, jobs ativos são consultados pelo controlador ún
 
 ### Arquitetura desejada/futura
 
-M7-A até M7-E estão concluídos na branch de lifecycle. Nenhum milestone posterior está autorizado ou definido neste documento.
+M7-A até M7-E e o Authentication UX estão concluídos no código desta branch. Nenhum onboarding ou milestone posterior está autorizado ou definido neste documento.
 
 ---
 
 ## 8. Roadmap imediato
 
-**M7-A, M7-B, M7-C, M7-D e M7-E estão concluídos na branch `m7-job-lifecycle-reliability`.** Antes de propor outro milestone, deve-se:
+**M7-A até M7-E estão mergeados em `main`; o Authentication UX está concluído na branch `fix/product-validation-auth`.** Antes de propor outro milestone, deve-se:
 1. Ler este `PROJECT_HANDOFF.md` por completo.
 2. Verificar se ele ainda corresponde ao código real (grep/leitura direta — não presumir).
 3. Rodar `npx tsc --noEmit`, `npx next build` e `npx vitest run` e confirmar que o estado descrito na seção 5 ainda bate.
-4. Rodar `git status` na branch `m7-job-lifecycle-reliability` e inspecionar alterações locais.
+4. Rodar `git status` na branch atual e inspecionar alterações locais.
 5. Rodar `npx tsx scripts/apply-migrations.ts` e confirmar no-op/checksums, seguido de `npx tsx scripts/verify-m7-a.ts`.
-6. Definir e aprovar explicitamente o próximo escopo; a conclusão do M7 não autoriza merge na `main` nem início automático de outra fase.
+6. Definir e aprovar explicitamente o próximo escopo; esta correção não autoriza onboarding, merge nem início automático de outra fase.
 
-**Próxima fase:** não definida. O merge da branch do M7 na `main` depende de decisão explícita.
+**Próxima fase:** não definida. O merge da branch de autenticação na `main` depende de decisão explícita.
 
 ---
 
@@ -268,7 +277,7 @@ M7-A até M7-E estão concluídos na branch de lifecycle. Nenhum milestone poste
 
 **Migration tooling M7-A**: `scripts/migration-state.ts`, `scripts/apply-migrations.ts`, `scripts/register-migration.ts`, `scripts/verify-m7-a.ts`.
 
-**Auth/autorização**: `src/lib/auth.ts` (`getUserFromRequest`, `checkWorkspaceAuthorization`, `getAuthorizedTenantData`), `src/lib/supabase-server.ts` (client Supabase só com anon key, usado só pra verificar JWT).
+**Auth/autorização**: `src/proxy.ts` (refresh/redirect otimista), `src/lib/supabase-session.ts` (cookies SSR request-scoped), `src/app/(auth)/login/page.tsx`, `login-form.tsx`, `actions.ts`, `src/lib/auth.ts` (`getUserFromRequest`, `checkWorkspaceAuthorization`, `getAuthorizedTenantData`) e `src/lib/supabase-server.ts` (compatibilidade Bearer/legacy JWT).
 
 **Coleta/pipeline/worker**: `src/collectors/types.ts`, `src/collectors/apify/client.ts`, `src/lib/orchestrator.ts`, `src/lib/worker.ts`, `src/services/job-orchestrator.service.ts`, `src/services/job-lifecycle.service.ts`, `src/services/collection-job-worker.service.ts`, `src/services/raw-ingestion.service.ts`, `src/services/durable-processing.service.ts`, `src/services/normalized-ingestion.service.ts`.
 
@@ -288,11 +297,11 @@ M7-A até M7-E estão concluídos na branch de lifecycle. Nenhum milestone poste
 - `src/app/api/webhooks/apify/route.ts` (fora do prefixo de workspace, é o callback da Apify)
 - `src/app/api/internal/collection-worker/route.ts` (fora do prefixo de workspace, endpoint global protegido por `CRON_SECRET` para Vercel/Supabase Cron)
 
-**Páginas principais**: `src/app/layout.tsx`, `layout-shell.tsx`, `src/context/workspace-context.tsx`, `src/app/overview/page.tsx`, `src/app/monitored-entities/page.tsx`, `src/app/feed/page.tsx` + `feed/[contentId]/page.tsx`, `src/app/collection-jobs/page.tsx` + `collection-jobs/[jobId]/page.tsx`, `src/lib/job-lifecycle-view.ts`, `src/lib/workspace-job-poller.ts`, `src/app/globals.css` (design system único, CSS puro sem framework).
+**Páginas principais**: `src/app/layout.tsx`, `src/app/(app)/layout.tsx`, `layout-shell.tsx`, `src/context/workspace-context.tsx`, `src/app/(app)/overview/page.tsx`, `src/app/(app)/monitored-entities/page.tsx`, `src/app/(app)/feed/page.tsx` + `feed/[contentId]/page.tsx`, `src/app/(app)/collection-jobs/page.tsx` + `collection-jobs/[jobId]/page.tsx`, `src/lib/job-lifecycle-view.ts`, `src/lib/workspace-job-poller.ts`, `src/app/globals.css` (design system único, CSS puro sem framework). Route Groups não alteram as URLs públicas.
 
 **Scheduler/configuração**: `vercel.json` (cron por minuto), `.env.example` (`CRON_SECRET`, batch e time budget) e `src/lib/secret.ts` (comparações constant-time).
 
-**Testes**: `src/__tests__/*.test.ts` (23 arquivos, estado descrito na seção 5), incluindo `migration-checksum.test.ts`, `job-lifecycle-foundation.test.ts`, `job-lifecycle.test.ts`, `durable-processing.test.ts`, `collection-job-worker.test.ts`, `collection-worker-route.test.ts`, `job-lifecycle-view.test.ts` e `workspace-job-poller.test.ts`.
+**Testes**: `src/__tests__/*.test.ts` (27 arquivos, estado descrito na seção 5), incluindo `auth-actions.test.ts`, `auth-proxy.test.ts`, `authentication.test.ts`, `workspace-route-auth.test.ts`, `workspace-state.test.ts`, `migration-checksum.test.ts`, `job-lifecycle-foundation.test.ts`, `job-lifecycle.test.ts`, `durable-processing.test.ts`, `collection-job-worker.test.ts`, `collection-worker-route.test.ts`, `job-lifecycle-view.test.ts` e `workspace-job-poller.test.ts`.
 
 ---
 
@@ -303,7 +312,7 @@ M7-A até M7-E estão concluídos na branch de lifecycle. Nenhum milestone poste
 - **Não duplicar infraestrutura** — repositories, padrões de auth, cursor/keyset, resolução sem N+1 e design system (`globals.css`) já existem; reaproveitar, não reinventar.
 - **Não implementar milestones automaticamente** — cada milestone desta sessão foi planejado, apresentado e aprovado explicitamente antes de qualquer código ser escrito.
 - **Sempre planejar primeiro alterações arquiteturais** — usar modo de planejamento, investigar o código real, questionar decisões relevantes com o usuário antes de escolher silenciosamente entre alternativas.
-- **Manter compatibilidade com os testes existentes** — 158 testes passando é a linha de base pós-M7-E; qualquer mudança que quebre um teste existente precisa ser justificada, não silenciada.
+- **Manter compatibilidade com os testes existentes** — 176 testes passando é a linha de base após o Authentication UX; qualquer mudança que quebre um teste existente precisa ser justificada, não silenciada.
 - **Preservar a cobertura do retry automático e da UI** — failure webhook duplicado/concorrente, claim de múltiplos workers, webhooks atrasados, crash recovery, falha parcial de normalização e lifecycle do polling estão cobertos.
 - **Validar migrations/índices com dados reais ou sintéticos relevantes** — `EXPLAIN ANALYZE` contra volume realista antes de considerar um índice novo pronto, não só análise teórica (lição concreta do M4: `ANY(array)` derrubou o uso de índice de forma que só apareceu com dados sintéticos em volume, nunca seria pego só por leitura de código).
 - **Não acoplar a execução à UI** — o M7-D executa retries/recovery server-side; o polling M7-E só observa estado e pode ser pausado/limitado sem afetar o worker.

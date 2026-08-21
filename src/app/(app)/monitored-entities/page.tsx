@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { useWorkspace } from '../../context/workspace-context';
+import { useWorkspace } from '../../../context/workspace-context';
 import {
   Users,
   Plus,
@@ -17,7 +17,7 @@ import {
   createWorkspaceJobPoller,
   type PollingJobReference,
   type WorkspaceJobPoller,
-} from '../../lib/workspace-job-poller';
+} from '../../../lib/workspace-job-poller';
 
 interface SourceLink {
   id: string;

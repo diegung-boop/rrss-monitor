@@ -1,6 +1,4 @@
 import React from 'react';
-import { WorkspaceProvider } from '../context/workspace-context';
-import LayoutShell from './layout-shell';
 import './globals.css';
 
 export const metadata = {
@@ -15,13 +13,7 @@ export default function RootLayout({
 }) {
   return (
     <html lang="en">
-      <body>
-        <WorkspaceProvider>
-          <LayoutShell>
-            {children}
-          </LayoutShell>
-        </WorkspaceProvider>
-      </body>
+      <body>{children}</body>
     </html>
   );
 }

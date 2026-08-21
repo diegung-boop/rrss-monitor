@@ -2,7 +2,7 @@
 
 import React, { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { useWorkspace } from '../../context/workspace-context';
+import { useWorkspace } from '../../../context/workspace-context';
 import {
   Users, 
   Rss, 
@@ -18,7 +18,7 @@ import {
   Sparkles,
   ExternalLink
 } from 'lucide-react';
-import { summarizeRecentJobOutcomes } from '../../lib/job-lifecycle-view';
+import { summarizeRecentJobOutcomes } from '../../../lib/job-lifecycle-view';
 
 interface TelemetryOverview {
   monitoredEntitiesCount: number;

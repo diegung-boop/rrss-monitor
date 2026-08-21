@@ -2,7 +2,7 @@
 
 import React, { useEffect, useState, useCallback } from 'react';
 import { useRouter, useSearchParams, usePathname } from 'next/navigation';
-import { useWorkspace } from '../../context/workspace-context';
+import { useWorkspace } from '../../../context/workspace-context';
 import {
   Database,
   Layers,
@@ -16,7 +16,7 @@ import {
   formatLifecycleLabel,
   formatRetryBudget,
   type RetryBudgetView,
-} from '../../lib/job-lifecycle-view';
+} from '../../../lib/job-lifecycle-view';
 
 interface CurrentAttempt {
   id: string;

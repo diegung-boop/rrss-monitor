@@ -1,4 +1,5 @@
 import { getSupabaseServer } from './supabase-server';
+import { createSupabaseRequestClient } from './supabase-session';
 import { query } from './db';
 
 export interface AuthUser {
@@ -28,15 +29,19 @@ export async function getUserFromRequest(req: Request): Promise<AuthUser> {
     }
   }
 
-  if (!token) {
-    throw new Error('Unauthorized: No authentication token found');
-  }
-
-  const supabase = getSupabaseServer();
-  const { data: { user }, error } = await supabase.auth.getUser(token);
+  // Bearer tokens and the legacy single-token cookies remain supported for
+  // existing API clients. New product sessions use @supabase/ssr cookies,
+  // which can be chunked and must be decoded by the SSR client.
+  const supabase = token
+    ? getSupabaseServer()
+    : createSupabaseRequestClient(req);
+  const { data: { user }, error } = token
+    ? await supabase.auth.getUser(token)
+    : await supabase.auth.getUser();
 
   if (error || !user) {
-    throw new Error(`Unauthorized: Invalid session token - ${error?.message || 'User not found'}`);
+    const reason = token ? 'Invalid session token' : 'No valid authentication session';
+    throw new Error(`Unauthorized: ${reason} - ${error?.message || 'User not found'}`);
   }
 
   return {

@@ -2,7 +2,7 @@
 
 import React, { useCallback, useEffect, useState } from 'react';
 import { useRouter, useParams } from 'next/navigation';
-import { useWorkspace } from '../../../context/workspace-context';
+import { useWorkspace } from '../../../../context/workspace-context';
 import {
   ArrowLeft,
   Layers,
@@ -19,7 +19,7 @@ import {
   formatLifecycleLabel,
   formatRetryBudget,
   type RetryBudgetView,
-} from '../../../lib/job-lifecycle-view';
+} from '../../../../lib/job-lifecycle-view';
 
 interface JobAttempt {
   id: string;

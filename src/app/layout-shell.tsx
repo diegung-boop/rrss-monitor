@@ -11,13 +11,26 @@ import {
   Menu, 
   X, 
   ChevronDown, 
-  ShieldAlert
+  ShieldAlert,
+  Loader2,
+  LogOut,
+  RefreshCw
 } from 'lucide-react';
 import { useWorkspace } from '../context/workspace-context';
+import { logoutAction } from './(auth)/login/actions';
 
 export default function LayoutShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
-  const { currentWorkspace, workspaces, setWorkspace, loading } = useWorkspace();
+  const {
+    currentWorkspace,
+    workspaces,
+    setWorkspace,
+    user,
+    status,
+    error,
+    loading,
+    retry,
+  } = useWorkspace();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [showWorkspaceDropdown, setShowWorkspaceDropdown] = useState(false);
 
@@ -31,6 +44,51 @@ export default function LayoutShell({ children }: { children: React.ReactNode })
   const handleWorkspaceChange = (id: string) => {
     setWorkspace(id);
     setShowWorkspaceDropdown(false);
+  };
+
+  const userInitials = user?.email
+    ? user.email.slice(0, 2).toUpperCase()
+    : '--';
+
+  const renderPageContent = () => {
+    if (status === 'loading' || status === 'unauthenticated') {
+      return (
+        <div className="telemetry-loading-container" role="status">
+          <Loader2 size={32} className="animate-spin" aria-hidden="true" />
+          <span className="loading-text">
+            {status === 'unauthenticated' ? 'Redirecionando para o login...' : 'Carregando seu workspace...'}
+          </span>
+        </div>
+      );
+    }
+
+    if (status === 'load_error') {
+      return (
+        <div className="error-boundary-card" role="alert">
+          <ShieldAlert size={36} className="error-icon" aria-hidden="true" />
+          <h2 className="error-title">Falha ao carregar workspaces</h2>
+          <p className="error-message">{error}</p>
+          <button className="retry-button" type="button" onClick={retry}>
+            <RefreshCw size={15} aria-hidden="true" />
+            Tentar novamente
+          </button>
+        </div>
+      );
+    }
+
+    if (status === 'authenticated_without_workspace') {
+      return (
+        <div className="placeholder-container">
+          <ShieldAlert className="placeholder-icon" aria-hidden="true" />
+          <h2 className="placeholder-title">Conta sem acesso a workspace</h2>
+          <p className="placeholder-text">
+            Sua autenticação está válida, mas sua conta ainda não possui membership em uma organização com workspace.
+          </p>
+        </div>
+      );
+    }
+
+    return children;
   };
 
   return (
@@ -119,13 +177,18 @@ export default function LayoutShell({ children }: { children: React.ReactNode })
           <div className="header-actions">
             {/* Workspace Selector */}
             <div style={{ position: 'relative' }}>
-              <div 
+              <button
+                type="button"
                 className="workspace-selector"
                 onClick={() => setShowWorkspaceDropdown(!showWorkspaceDropdown)}
+                disabled={status !== 'ready'}
+                aria-expanded={showWorkspaceDropdown}
               >
-                <span>{loading ? 'Loading workspace...' : currentWorkspace?.name || 'No Workspace Selected'}</span>
+                <span>
+                  {loading ? 'Carregando workspace...' : currentWorkspace?.name || 'Sem workspace disponível'}
+                </span>
                 <ChevronDown size={14} style={{ opacity: 0.7 }} />
-              </div>
+              </button>
 
               {showWorkspaceDropdown && workspaces.length > 0 && (
                 <div 
@@ -165,15 +228,20 @@ export default function LayoutShell({ children }: { children: React.ReactNode })
 
             {/* User Profile */}
             <div className="user-profile">
-              <div className="user-avatar">OP</div>
-              <span className="user-name">Agent Operational</span>
+              <div className="user-avatar" aria-hidden="true">{userInitials}</div>
+              <span className="user-name">{user?.email ?? 'Autenticando...'}</span>
+              <form action={logoutAction}>
+                <button className="logout-button" type="submit" aria-label="Sair da conta" title="Sair">
+                  <LogOut size={16} aria-hidden="true" />
+                </button>
+              </form>
             </div>
           </div>
         </header>
 
         {/* Page Content */}
         <main className="page-container">
-          {children}
+          {renderPageContent()}
         </main>
       </div>
     </div>

@@ -2,9 +2,14 @@ import { describe, it, expect, beforeAll, afterAll, vi, beforeEach } from 'vites
 import { query } from '../lib/db';
 import { getUserFromRequest, getAuthorizedTenantData, checkWorkspaceAuthorization } from '../lib/auth';
 import * as supabaseServer from '../lib/supabase-server';
+import * as supabaseSession from '../lib/supabase-session';
 
 vi.mock('../lib/supabase-server', () => ({
   getSupabaseServer: vi.fn(),
+}));
+
+vi.mock('../lib/supabase-session', () => ({
+  createSupabaseRequestClient: vi.fn(),
 }));
 
 describe('Multi-Tenant Isolation and Authentication Unit Tests', () => {
@@ -70,7 +75,16 @@ describe('Multi-Tenant Isolation and Authentication Unit Tests', () => {
         headers: {},
       });
 
-      await expect(getUserFromRequest(mockRequest)).rejects.toThrow('No authentication token found');
+      vi.spyOn(supabaseSession, 'createSupabaseRequestClient').mockReturnValue({
+        auth: {
+          getUser: vi.fn().mockResolvedValue({
+            data: { user: null },
+            error: new Error('Auth session missing'),
+          }),
+        },
+      } as any);
+
+      await expect(getUserFromRequest(mockRequest)).rejects.toThrow('No valid authentication session');
     });
 
     it('should extract and verify a valid token from Authorization Bearer header', async () => {
@@ -115,6 +129,28 @@ describe('Multi-Tenant Isolation and Authentication Unit Tests', () => {
       expect(user.id).toBe(mockUser2.id);
       expect(user.email).toBe(mockUser2.email);
       expect(mockGetUser).toHaveBeenCalledWith('session-cookie-token-456');
+    });
+
+    it('should verify chunked SSR cookies through a request-scoped client', async () => {
+      const mockRequest = new Request('http://localhost/api/workspaces', {
+        headers: {
+          Cookie: 'sb-project-auth-token.0=chunk-one; sb-project-auth-token.1=chunk-two',
+        },
+      });
+      const mockGetUser = vi.fn().mockResolvedValue({
+        data: { user: { id: mockUser1.id, email: mockUser1.email } },
+        error: null,
+      });
+
+      vi.spyOn(supabaseSession, 'createSupabaseRequestClient').mockReturnValue({
+        auth: { getUser: mockGetUser },
+      } as any);
+
+      const user = await getUserFromRequest(mockRequest);
+
+      expect(user).toEqual(mockUser1);
+      expect(supabaseSession.createSupabaseRequestClient).toHaveBeenCalledWith(mockRequest);
+      expect(mockGetUser).toHaveBeenCalledWith();
     });
   });
 
