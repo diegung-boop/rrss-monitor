@@ -1,0 +1,41 @@
+# Dependencies
+node_modules/
+
+# Environment (NEVER commit secrets)
+.env
+.env.local
+.env.production
+.env.*.local
+.env.*
+!.env.example
+
+# Supabase
+supabase/.temp/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+
+# Build
+dist/
+.next/
+out/
+.vercel/
+*.tsbuildinfo
+
+# Test
+coverage/
+
+# Logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Local database exports
+*.dump
+*.backup
