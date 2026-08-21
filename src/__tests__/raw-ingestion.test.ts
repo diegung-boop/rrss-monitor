@@ -9,6 +9,8 @@ describe('RAW Ingestion Service Integration', () => {
   let sourceId: string;
   let jobId1: string;
   let jobId2: string;
+  let attemptId1: string;
+  let attemptId2: string;
 
   const repository = new RawPayloadRepository();
   const service = new RawIngestionService(repository);
@@ -43,6 +45,21 @@ describe('RAW Ingestion Service Integration', () => {
       [workspaceId, sourceId]
     );
     jobId2 = jobRes2.rows[0].id;
+
+    const attemptRes1 = await query(
+      `INSERT INTO collection_job_attempts
+        (collection_job_id, attempt_number, status, provider, completed_at)
+       VALUES ($1, 1, 'failed', 'test_provider', now()) RETURNING id`,
+      [jobId1]
+    );
+    attemptId1 = attemptRes1.rows[0].id;
+    const attemptRes2 = await query(
+      `INSERT INTO collection_job_attempts
+        (collection_job_id, attempt_number, status, provider, completed_at)
+       VALUES ($1, 1, 'failed', 'test_provider', now()) RETURNING id`,
+      [jobId2]
+    );
+    attemptId2 = attemptRes2.rows[0].id;
   });
 
   afterAll(async () => {
@@ -59,7 +76,7 @@ describe('RAW Ingestion Service Integration', () => {
       { text: 'Nice!', ownerUsername: 'commenter_abc', id: 'comment_123' },
     ];
 
-    const result = await service.ingestRawItems(jobId1, sourceId, items);
+    const result = await service.ingestRawItems(jobId1, attemptId1, sourceId, items);
 
     expect(result.totalReceived).toBe(3);
     expect(result.totalCreated).toBe(3);
@@ -78,13 +95,13 @@ describe('RAW Ingestion Service Integration', () => {
     expect(types).toContain('comment');
   });
 
-  it('should enforce idempotency inside the same collection job', async () => {
+  it('should enforce idempotency inside the same collection attempt', async () => {
     const items = [
       { id: 'post_123', shortCode: 'C_post123', caption: 'Post caption', likesCount: 100 }, // Duplicate of previous test in same job
       { id: 'post_456', shortCode: 'C_post456', caption: 'Another post', likesCount: 200 }, // New
     ];
 
-    const result = await service.ingestRawItems(jobId1, sourceId, items);
+    const result = await service.ingestRawItems(jobId1, attemptId1, sourceId, items);
 
     // The first item (post_123) should be skipped because of the unique constraint
     expect(result.totalReceived).toBe(2);
@@ -98,7 +115,7 @@ describe('RAW Ingestion Service Integration', () => {
       { id: 'post_123', shortCode: 'C_post123', caption: 'Post caption observed again', likesCount: 150 }, // Same external_id, different job
     ];
 
-    const result = await service.ingestRawItems(jobId2, sourceId, items);
+    const result = await service.ingestRawItems(jobId2, attemptId2, sourceId, items);
 
     // Should succeed because it is a different job
     expect(result.totalCreated).toBe(1);
@@ -122,8 +139,10 @@ describe('RAW Ingestion Service Integration', () => {
     // Attempting to save with an invalid collectionJobId (UUID format mismatch) should cause a database error.
     const invalidJobInput = {
       collectionJobId: 'not-a-uuid',
+      collectionJobAttemptId: 'not-a-uuid',
       sourceId,
       externalId: 'post_err',
+      dedupeKey: 'external:post_err',
       contentType: 'post' as const,
       payload: { test: 'error' },
     };
@@ -136,15 +155,19 @@ describe('RAW Ingestion Service Integration', () => {
     const batchInputs = [
       {
         collectionJobId: jobId1,
+        collectionJobAttemptId: attemptId1,
         sourceId,
         externalId: 'post_resilient_ok',
+        dedupeKey: 'external:post_resilient_ok',
         contentType: 'post' as const,
         payload: { text: 'ok' },
       },
       {
         collectionJobId: 'not-a-uuid-either',
+        collectionJobAttemptId: 'not-a-uuid-either',
         sourceId,
         externalId: 'post_resilient_err',
+        dedupeKey: 'external:post_resilient_err',
         contentType: 'post' as const,
         payload: { text: 'error' },
       },
@@ -155,5 +178,17 @@ describe('RAW Ingestion Service Integration', () => {
     expect(batchRes.failedCount).toBe(1);
     expect(batchRes.errors.length).toBe(1);
     expect(batchRes.errors[0].externalId).toBe('post_resilient_err');
+  });
+
+  it('deduplicates RAW items without external_id by canonical payload digest', async () => {
+    const item = { value: 42, nested: { beta: true, alpha: 'same' } };
+    const first = await service.ingestRawItems(jobId1, attemptId1, sourceId, [item]);
+    const replay = await service.ingestRawItems(jobId1, attemptId1, sourceId, [
+      { nested: { alpha: 'same', beta: true }, value: 42 },
+    ]);
+
+    expect(first.totalCreated).toBe(1);
+    expect(replay.totalCreated).toBe(0);
+    expect(replay.totalSkipped).toBe(1);
   });
 });

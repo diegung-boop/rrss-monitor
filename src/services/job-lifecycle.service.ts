@@ -13,11 +13,24 @@ import {
 } from '../repositories/collection-job.repository';
 import { CollectionJobAttemptRepository } from '../repositories/collection-job-attempt.repository';
 import { CollectionJobEventRepository } from '../repositories/collection-job-event.repository';
+import type { DurableProcessingError } from '../domain/raw-processing';
 
 export interface DispatchClaim {
   job: CollectionJobRecord;
   attempt: CollectionJobAttemptRecord;
   leaseToken: string;
+}
+
+export interface ProcessingClaim {
+  job: CollectionJobRecord;
+  attempt: CollectionJobAttemptRecord;
+  leaseToken: string;
+}
+
+export interface ProcessingRetryResult {
+  job: CollectionJobRecord;
+  attempt: CollectionJobAttemptRecord;
+  retryScheduled: boolean;
 }
 
 export type WebhookTransition =
@@ -43,6 +56,8 @@ export type WebhookTransition =
 
 export interface JobLifecycleOptions {
   dispatchLeaseMs?: number;
+  processingLeaseMs?: number;
+  maxProcessingRetries?: number;
   now?: () => Date;
 }
 
@@ -50,6 +65,8 @@ const TERMINAL_ATTEMPT_STATUSES = new Set(['succeeded', 'partial', 'failed']);
 
 export class JobLifecycleService {
   private readonly dispatchLeaseMs: number;
+  private readonly processingLeaseMs: number;
+  private readonly maxProcessingRetries: number;
   private readonly now: () => Date;
 
   constructor(
@@ -59,6 +76,8 @@ export class JobLifecycleService {
     options: JobLifecycleOptions = {}
   ) {
     this.dispatchLeaseMs = options.dispatchLeaseMs ?? 2 * 60_000;
+    this.processingLeaseMs = options.processingLeaseMs ?? 5 * 60_000;
+    this.maxProcessingRetries = options.maxProcessingRetries ?? 3;
     this.now = options.now ?? (() => new Date());
   }
 
@@ -327,15 +346,25 @@ export class JobLifecycleService {
     const client = await getClient();
     try {
       await client.query('BEGIN');
-      const attempt = await this.attemptRepo.lockByProviderRunId(
+      const locatedAttempt = await this.attemptRepo.findByProviderRunIdWithClient(
         client,
         provider,
         providerRunId
       );
-      if (!attempt) {
+      if (!locatedAttempt) {
         throw new Error(`No attempt found for provider ${provider} and runId ${providerRunId}`);
       }
-      const job = await this.jobRepo.lockForUpdate(client, attempt.collection_job_id);
+      // Global lock order is collection_jobs -> collection_job_attempts. RAW FK
+      // checks use that order too, avoiding webhook/RAW persistence deadlocks.
+      const job = await this.jobRepo.lockForUpdate(client, locatedAttempt.collection_job_id);
+      const attempt = await this.attemptRepo.lockById(client, locatedAttempt.id);
+      if (
+        !attempt
+        || attempt.provider !== provider
+        || attempt.provider_run_id !== providerRunId
+      ) {
+        throw new Error(`Attempt identity changed while resolving provider run ${providerRunId}`);
+      }
       if (!job) throw new Error(`Job not found for attempt ${attempt.id}`);
 
       const normalizedStatus = providerStatus.toUpperCase();
@@ -456,6 +485,348 @@ export class JobLifecycleService {
     } catch (error) {
       await client.query('ROLLBACK').catch((): undefined => undefined);
       throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  /** Atomically acquire or recover the lease that serializes durable processing. */
+  async claimProcessing(
+    attemptId: string,
+    leaseOwner = `processing:${process.pid}:${randomUUID()}`
+  ): Promise<ProcessingClaim | null> {
+    const client = await getClient();
+    try {
+      await client.query('BEGIN');
+      const now = this.now();
+      const leaseToken = randomUUID();
+      const leaseExpiresAt = new Date(now.getTime() + this.processingLeaseMs);
+      const locatedAttempt = await this.attemptRepo.findByIdWithClient(client, attemptId);
+      if (!locatedAttempt) {
+        await client.query('COMMIT');
+        return null;
+      }
+      const job = await this.jobRepo.lockForUpdate(client, locatedAttempt.collection_job_id);
+      if (!job || job.status !== 'processing') {
+        await client.query('COMMIT');
+        return null;
+      }
+      const attempt = await this.attemptRepo.claimProcessing(
+        client,
+        attemptId,
+        leaseOwner,
+        leaseToken,
+        leaseExpiresAt,
+        now
+      );
+      if (!attempt) {
+        await client.query('COMMIT');
+        return null;
+      }
+      await this.eventRepo.insert({
+        collectionJobId: job.id,
+        attemptId: attempt.id,
+        eventType: 'attempt.processing_claimed',
+        eventKey: `attempt:${attempt.id}:processing-claimed:${leaseToken}`,
+        stage: 'processing',
+        fromStatus: attempt.status,
+        toStatus: attempt.status,
+        details: {
+          leaseOwner,
+          leaseExpiresAt: leaseExpiresAt.toISOString(),
+          processingRetryCount: attempt.processing_retry_count,
+        },
+      }, client);
+      await client.query('COMMIT');
+      return { job, attempt, leaseToken };
+    } catch (error) {
+      await client.query('ROLLBACK').catch((): undefined => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async recordRawPersistence(
+    claim: ProcessingClaim,
+    rawSummary: Record<string, unknown>,
+    providerMetadata: Record<string, unknown> = {}
+  ): Promise<ProcessingClaim> {
+    const client = await getClient();
+    try {
+      await client.query('BEGIN');
+      const job = await this.jobRepo.lockForUpdate(client, claim.job.id);
+      if (!job || job.status !== 'processing') throw new StaleLeaseError(claim.attempt.id);
+      const attempt = await this.attemptRepo.updateWithProcessingFence(
+        client,
+        claim.attempt.id,
+        claim.leaseToken,
+        {
+          processing_stage: 'raw_persisted',
+          provider_metadata: {
+            ...claim.attempt.provider_metadata,
+            ...providerMetadata,
+            rawIngestion: rawSummary,
+          },
+        }
+      );
+      if (!attempt) throw new StaleLeaseError(claim.attempt.id);
+      await this.eventRepo.insert({
+        collectionJobId: claim.job.id,
+        attemptId: attempt.id,
+        eventType: 'attempt.raw_persisted',
+        eventKey: `attempt:${attempt.id}:raw-persisted`,
+        stage: 'raw_persistence',
+        fromStatus: attempt.status,
+        toStatus: attempt.status,
+        details: rawSummary,
+      }, client);
+      await client.query('COMMIT');
+      return { ...claim, attempt };
+    } catch (error) {
+      await client.query('ROLLBACK').catch((): undefined => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  /**
+   * Processing retries reuse the same provider attempt and RAW rows. The limit
+   * is additional processing retries: 3 means the initial pass plus 3 replays.
+   */
+  async scheduleProcessingRetry(
+    claim: ProcessingClaim,
+    error: DurableProcessingError,
+    terminal?: {
+      outcome: 'partial' | 'failed';
+      resultSummary: Record<string, unknown>;
+    }
+  ): Promise<ProcessingRetryResult> {
+    const client = await getClient();
+    try {
+      await client.query('BEGIN');
+      const now = this.now();
+      const job = await this.jobRepo.lockForUpdate(client, claim.job.id);
+      if (!job) throw new Error(`Job not found: ${claim.job.id}`);
+      const nextRetryCount = claim.attempt.processing_retry_count + 1;
+      const retryScheduled = error.retryable && nextRetryCount <= this.maxProcessingRetries;
+      const scheduledAt = retryScheduled
+        ? nextAttemptAt(job.id, nextRetryCount, now)
+        : null;
+      const terminalAttemptStatus = terminal?.outcome ?? 'failed';
+      const attempt = await this.attemptRepo.updateWithProcessingFence(
+        client,
+        claim.attempt.id,
+        claim.leaseToken,
+        retryScheduled
+          ? {
+              processing_retry_count: nextRetryCount,
+              processing_stage: error.stage,
+              next_action_at: scheduledAt,
+              failure_stage: error.stage,
+              failure_code: error.code,
+              error_message: error.message,
+              retryable: true,
+              lease_owner: null,
+              lease_token: null,
+              lease_expires_at: null,
+              heartbeat_at: null,
+            }
+          : {
+              status: terminalAttemptStatus,
+              completed_at: now,
+              processing_stage: terminal?.outcome ?? 'failed',
+              next_action_at: null,
+              failure_stage: error.stage,
+              failure_code: error.retryable ? 'processing_retry_budget_exhausted' : error.code,
+              error_message: error.message,
+              retryable: false,
+              result_summary: terminal?.resultSummary ?? null,
+              lease_owner: null,
+              lease_token: null,
+              lease_expires_at: null,
+              heartbeat_at: null,
+            }
+      );
+      if (!attempt) throw new StaleLeaseError(claim.attempt.id);
+      const updatedJob = await this.jobRepo.updateWithClient(client, job.id, retryScheduled
+        ? {
+            status: 'processing',
+            last_transition_at: now,
+            error_message: `Processing retry ${nextRetryCount} scheduled: ${error.message}`,
+          }
+        : {
+            status: terminal?.outcome ?? 'failed',
+            completed_at: now,
+            next_attempt_at: null,
+            last_transition_at: now,
+            terminal_reason_code: error.retryable
+              ? 'processing_retry_budget_exhausted'
+              : error.code,
+            error_message: error.message,
+            result_summary: terminal?.resultSummary ?? null,
+          });
+      await this.eventRepo.insert({
+        collectionJobId: job.id,
+        attemptId: attempt.id,
+        eventType: retryScheduled
+          ? 'attempt.processing_retry_scheduled'
+          : `attempt.processing_${terminal?.outcome ?? 'failed'}`,
+        eventKey: `attempt:${attempt.id}:processing-retry:${nextRetryCount}:${retryScheduled ? 'scheduled' : 'failed'}`,
+        stage: error.stage,
+        fromStatus: 'processing',
+        toStatus: updatedJob.status,
+        details: {
+          code: error.code,
+          retryable: error.retryable,
+          processingRetryCount: retryScheduled ? nextRetryCount : claim.attempt.processing_retry_count,
+          maximumProcessingRetries: this.maxProcessingRetries,
+          nextActionAt: scheduledAt?.toISOString() ?? null,
+          resultSummary: retryScheduled ? null : terminal?.resultSummary ?? null,
+        },
+      }, client);
+      await client.query('COMMIT');
+      return { job: updatedJob, attempt, retryScheduled };
+    } catch (caught) {
+      await client.query('ROLLBACK').catch((): undefined => undefined);
+      throw caught;
+    } finally {
+      client.release();
+    }
+  }
+
+  async finishDurableProcessing(
+    claim: ProcessingClaim,
+    outcome: 'completed' | 'partial' | 'failed',
+    resultSummary: Record<string, unknown>,
+    error?: DurableProcessingError
+  ): Promise<CollectionJobRecord> {
+    const client = await getClient();
+    try {
+      await client.query('BEGIN');
+      const now = this.now();
+      const attemptStatus = outcome === 'completed' ? 'succeeded' : outcome;
+      const job = await this.jobRepo.lockForUpdate(client, claim.job.id);
+      if (!job || job.status !== 'processing') throw new StaleLeaseError(claim.attempt.id);
+      const attempt = await this.attemptRepo.updateWithProcessingFence(
+        client,
+        claim.attempt.id,
+        claim.leaseToken,
+        {
+          status: attemptStatus,
+          completed_at: now,
+          processing_stage: outcome,
+          next_action_at: null,
+          failure_stage: outcome === 'completed' ? null : (error?.stage ?? 'normalization'),
+          failure_code: outcome === 'completed' ? null : (error?.code ?? `processing_${outcome}`),
+          error_message: outcome === 'completed' ? null : (error?.message ?? `Processing ${outcome}`),
+          retryable: outcome === 'completed' ? null : false,
+          result_summary: resultSummary,
+          lease_owner: null,
+          lease_token: null,
+          lease_expires_at: null,
+          heartbeat_at: null,
+        }
+      );
+      if (!attempt) throw new StaleLeaseError(claim.attempt.id);
+      const updatedJob = await this.jobRepo.updateWithClient(client, job.id, {
+        status: outcome,
+        completed_at: now,
+        next_attempt_at: null,
+        last_transition_at: now,
+        terminal_reason_code: outcome === 'completed' ? null : attempt.failure_code,
+        error_message: outcome === 'completed' ? null : attempt.error_message,
+        result_summary: resultSummary,
+      });
+      await this.eventRepo.insert({
+        collectionJobId: job.id,
+        attemptId: attempt.id,
+        eventType: outcome === 'completed' ? 'attempt.completed' : `attempt.${outcome}`,
+        eventKey: `attempt:${attempt.id}:processing:${outcome}`,
+        stage: 'processing',
+        fromStatus: 'processing',
+        toStatus: outcome,
+        details: { resultSummary, error: error?.message ?? null },
+      }, client);
+      await client.query('COMMIT');
+      return updatedJob;
+    } catch (caught) {
+      await client.query('ROLLBACK').catch((): undefined => undefined);
+      throw caught;
+    } finally {
+      client.release();
+    }
+  }
+
+  /** Empty profile output is a retryable provider contract failure (new attempt). */
+  async failProfileContract(
+    claim: ProcessingClaim,
+    error: DurableProcessingError
+  ): Promise<CollectionJobRecord> {
+    const client = await getClient();
+    try {
+      await client.query('BEGIN');
+      const now = this.now();
+      const job = await this.jobRepo.lockForUpdate(client, claim.job.id);
+      if (!job) throw new Error(`Job not found: ${claim.job.id}`);
+      const scheduleRetry = claim.attempt.attempt_number <= job.max_retries;
+      const scheduledAt = scheduleRetry
+        ? nextAttemptAt(job.id, claim.attempt.attempt_number, now)
+        : null;
+      const attempt = await this.attemptRepo.updateWithProcessingFence(
+        client,
+        claim.attempt.id,
+        claim.leaseToken,
+        {
+          status: 'failed',
+          completed_at: now,
+          processing_stage: 'contract',
+          next_action_at: scheduledAt,
+          failure_stage: 'contract',
+          failure_code: error.code,
+          error_message: error.message,
+          retryable: scheduleRetry,
+          lease_owner: null,
+          lease_token: null,
+          lease_expires_at: null,
+          heartbeat_at: null,
+        }
+      );
+      if (!attempt) throw new StaleLeaseError(claim.attempt.id);
+      const updatedJob = await this.jobRepo.updateWithClient(client, job.id, scheduleRetry
+        ? {
+            status: 'pending',
+            retry_count: claim.attempt.attempt_number,
+            next_attempt_at: scheduledAt,
+            completed_at: null,
+            last_transition_at: now,
+            terminal_reason_code: null,
+            error_message: error.message,
+          }
+        : {
+            status: 'failed',
+            next_attempt_at: null,
+            completed_at: now,
+            last_transition_at: now,
+            terminal_reason_code: 'retry_budget_exhausted',
+            error_message: error.message,
+          });
+      await this.eventRepo.insert({
+        collectionJobId: job.id,
+        attemptId: attempt.id,
+        eventType: scheduleRetry ? 'attempt.retry_scheduled' : 'attempt.contract_failed',
+        eventKey: `attempt:${attempt.id}:profile-empty`,
+        stage: 'contract',
+        fromStatus: 'processing',
+        toStatus: updatedJob.status,
+        details: { nextAttemptAt: scheduledAt?.toISOString() ?? null },
+      }, client);
+      await client.query('COMMIT');
+      return updatedJob;
+    } catch (caught) {
+      await client.query('ROLLBACK').catch((): undefined => undefined);
+      throw caught;
     } finally {
       client.release();
     }

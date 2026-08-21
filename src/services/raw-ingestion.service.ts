@@ -1,9 +1,11 @@
 import { RawPayloadRepository, RawPayloadInput } from '../repositories/raw-payload.repository';
 import { detectApifyItemType } from '../connectors/instagram/schemas';
 import { logger } from '../lib/logger';
+import { rawDedupeKey } from '../domain/raw-processing';
 
 export interface IngestionResult {
   jobId: string;
+  attemptId: string;
   sourceId: string;
   totalReceived: number;
   totalCreated: number;
@@ -28,19 +30,23 @@ export class RawIngestionService {
    */
   async ingestRawItems(
     jobId: string,
+    attemptId: string,
     sourceId: string,
     items: unknown[]
   ): Promise<IngestionResult> {
-    logger.info('raw_ingestion.start', { jobId, sourceId, itemCount: items.length });
+    logger.info('raw_ingestion.start', { jobId, attemptId, sourceId, itemCount: items.length });
 
-    const inputs: RawPayloadInput[] = items.map((item) => {
+    const inputs: RawPayloadInput[] = items.map((item): RawPayloadInput => {
       if (typeof item !== 'object' || item === null) {
+        const payload = { raw: item };
         return {
           collectionJobId: jobId,
+          collectionJobAttemptId: attemptId,
           sourceId,
           externalId: null,
+          dedupeKey: rawDedupeKey(null, payload),
           contentType: 'unknown' as const,
-          payload: { raw: item },
+          payload,
         };
       }
 
@@ -59,8 +65,10 @@ export class RawIngestionService {
 
       return {
         collectionJobId: jobId,
+        collectionJobAttemptId: attemptId,
         sourceId,
         externalId,
+        dedupeKey: rawDedupeKey(externalId, record),
         contentType,
         payload: record,
       };
@@ -70,6 +78,7 @@ export class RawIngestionService {
 
     logger.info('raw_ingestion.complete', {
       jobId,
+      attemptId,
       sourceId,
       received: items.length,
       created: summary.insertedCount,
@@ -79,6 +88,7 @@ export class RawIngestionService {
 
     return {
       jobId,
+      attemptId,
       sourceId,
       totalReceived: items.length,
       totalCreated: summary.insertedCount,

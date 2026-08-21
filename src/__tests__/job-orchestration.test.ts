@@ -123,6 +123,7 @@ describe('Job Orchestration and Webhook Handling Integration', () => {
     expect(finalJob!.status).toBe('completed');
     expect(finalJob!.result_summary).toEqual(
       expect.objectContaining({
+        schemaVersion: 2,
         rawReceived: 2,
         rawCreated: 2,
         actorsProcessed: 0, // No profile raw payload processed directly
@@ -133,6 +134,9 @@ describe('Job Orchestration and Webhook Handling Integration', () => {
     // Verify raw payloads exist
     const { rows: raws } = await query('SELECT * FROM raw_payloads WHERE collection_job_id = $1', [job.id]);
     expect(raws.length).toBe(2);
+    expect(raws.every((raw) => raw.collection_job_attempt_id === attempts[0].id)).toBe(true);
+    expect(raws.every((raw) => raw.is_processed && raw.processing_attempts === 1)).toBe(true);
+    expect(raws.every((raw) => raw.processed_at instanceof Date)).toBe(true);
 
     // Verify normalized content exists
     const { rows: contents } = await query('SELECT * FROM contents WHERE source_id = $1 AND external_id IN ($2, $3)', [
@@ -196,6 +200,7 @@ describe('Job Orchestration and Webhook Handling Integration', () => {
     // Exactly one should process, the other two lock on FOR UPDATE, see status 'processing' or 'completed' and abort
     expect(processedCount).toBe(1);
     expect(ignoredCount).toBe(2);
+    expect((await jobRepo.findByProviderRunId('mock_provider', runId))?.status).toBe('completed');
   });
 
   it('should increment retry count and transition back to pending on retryable errors (e.g., timeout)', async () => {

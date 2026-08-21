@@ -7,19 +7,29 @@ import { RawIngestionService } from './raw-ingestion.service';
 import { NormalizedIngestionService } from './normalized-ingestion.service';
 import { JobLifecycleService } from './job-lifecycle.service';
 import { normalizeDispatchError } from '../domain/provider-errors';
+import {
+  DurableProcessingError,
+  normalizeProcessingError,
+} from '../domain/raw-processing';
+import { DurableProcessingService } from './durable-processing.service';
+import { CollectionJobAttemptRepository } from '../repositories/collection-job-attempt.repository';
 import { createJobLogger } from '../lib/logger';
 
 export class JobOrchestratorService {
   private readonly lifecycle: JobLifecycleService;
+  private readonly durableProcessing: DurableProcessingService;
 
   constructor(
     private readonly collector: CollectorProvider,
     private readonly jobRepo = new CollectionJobRepository(),
     private readonly rawIngestion = new RawIngestionService(),
     private readonly normalizedIngestion = new NormalizedIngestionService(),
-    lifecycle?: JobLifecycleService
+    lifecycle?: JobLifecycleService,
+    durableProcessing?: DurableProcessingService
   ) {
     this.lifecycle = lifecycle ?? new JobLifecycleService(jobRepo);
+    this.durableProcessing = durableProcessing
+      ?? new DurableProcessingService(this.lifecycle, undefined, normalizedIngestion);
   }
 
   /** Atomically claim a pending job, create its attempt, then call the provider. */
@@ -104,54 +114,93 @@ export class JobOrchestratorService {
       return { status: transition.job.status, processed: true };
     }
 
-    try {
-      log.info('job.processing.start_ingestion');
-      const results = await this.collector.fetchResults(providerRunId);
-      const rawSummary = await this.rawIngestion.ingestRawItems(
-        transition.job.id,
-        transition.job.source_id,
-        results.items
-      );
+    return this.resumeProcessing(transition.attempt.id);
+  }
 
-      const rawPayloadsForIngestion = results.items.map((item) => {
-        let contentType = 'unknown';
-        if (item && typeof item === 'object') {
-          const record = item as Record<string, unknown>;
-          if ('biography' in record) contentType = 'profile';
-          else if ('shortCode' in record || 'caption' in record) contentType = 'post';
-          else if ('text' in record) contentType = 'comment';
-        }
-        return { contentType, payload: item };
-      });
-
-      const normalizedSummary = await this.normalizedIngestion.ingestJobPayloads(
-        transition.job.id,
-        transition.job.source_id,
-        rawPayloadsForIngestion
-      );
-      const resultSummary = {
-        rawReceived: rawSummary.totalReceived,
-        rawCreated: rawSummary.totalCreated,
-        rawSkipped: rawSummary.totalSkipped,
-        rawFailed: rawSummary.totalFailed,
-        actorsProcessed: normalizedSummary.actorsProcessed,
-        contentsProcessed: normalizedSummary.contentsProcessed,
-        interactionsProcessed: normalizedSummary.interactionsProcessed,
+  /** Resume a SUCCEEDED provider attempt exclusively from persisted state. */
+  async resumeProcessing(
+    attemptId: string
+  ): Promise<{ status: string; processed: boolean; reason?: string }> {
+    let claim = await this.lifecycle.claimProcessing(attemptId);
+    if (!claim) {
+      const attempt = await new CollectionJobAttemptRepository().findById(attemptId);
+      const attemptJob = attempt
+        ? await this.jobRepo.findById(attempt.collection_job_id)
+        : null;
+      return {
+        status: attemptJob?.status ?? 'processing',
+        processed: false,
+        reason: 'processing_not_eligible_or_already_claimed',
       };
-      const finalJob = await this.lifecycle.completeProcessing(
-        transition.attempt.id,
-        resultSummary
-      );
-      log.info('job.processing.completed', { summary: finalJob.result_summary });
-      return { status: finalJob.status, processed: true };
+    }
+
+    const log = createJobLogger(claim.job.id, {
+      attemptId: claim.attempt.id,
+      provider: claim.attempt.provider,
+      providerRunId: claim.attempt.provider_run_id,
+    });
+    try {
+      if (!claim.attempt.provider_metadata?.rawIngestion) {
+        if (!claim.attempt.provider_run_id) {
+          throw new DurableProcessingError(
+            'Processing attempt has no provider_run_id',
+            'provider_run_id_missing',
+            'provider_results',
+            false
+          );
+        }
+        log.info('job.processing.fetch_results');
+        const results = await this.collector.fetchResults(claim.attempt.provider_run_id);
+        if (results.status !== 'completed') {
+          throw new DurableProcessingError(
+            `Provider results are not completed (status=${results.status})`,
+            'provider_results_not_completed',
+            'provider_results',
+            true
+          );
+        }
+        const rawSummary = await this.rawIngestion.ingestRawItems(
+          claim.job.id,
+          claim.attempt.id,
+          claim.job.source_id,
+          results.items
+        );
+        if (rawSummary.totalFailed > 0) {
+          throw new DurableProcessingError(
+            `Failed to persist ${rawSummary.totalFailed} of ${rawSummary.totalReceived} RAW items`,
+            'raw_persistence_partial_failure',
+            'raw_persistence',
+            true
+          );
+        }
+        claim = await this.lifecycle.recordRawPersistence(
+          claim,
+          { ...rawSummary },
+          results.metadata ?? {}
+        );
+      }
+
+      const result = await this.durableProcessing.processClaim(claim);
+      log.info('job.processing.finished', {
+        status: result.status,
+        retryScheduled: result.retryScheduled,
+        resultSummary: result.resultSummary,
+      });
+      return { status: result.status, processed: true };
     } catch (error) {
-      const normalizedError = error instanceof Error ? error : new Error(String(error));
-      log.error('job.processing.failed', { error: normalizedError.message });
-      const finalJob = await this.lifecycle.failProcessing(
-        transition.attempt.id,
-        normalizedError
-      );
-      return { status: finalJob.status, processed: true };
+      const processingError = normalizeProcessingError(error, 'provider_results');
+      log.error('job.processing.retryable_failure', {
+        stage: processingError.stage,
+        code: processingError.code,
+        retryable: processingError.retryable,
+        error: processingError.message,
+      });
+      const retry = await this.lifecycle.scheduleProcessingRetry(claim, processingError);
+      return {
+        status: retry.job.status,
+        processed: true,
+        reason: retry.retryScheduled ? 'processing_retry_scheduled' : 'processing_failed',
+      };
     }
   }
 }

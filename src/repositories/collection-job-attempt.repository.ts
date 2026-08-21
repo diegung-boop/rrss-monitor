@@ -75,6 +75,29 @@ export class CollectionJobAttemptRepository {
     return result.rows[0] ?? null;
   }
 
+  async findByIdWithClient(
+    client: PoolClient,
+    id: string
+  ): Promise<CollectionJobAttemptRecord | null> {
+    const result = await client.query<CollectionJobAttemptRecord>(`
+      SELECT * FROM collection_job_attempts WHERE id = $1
+    `, [id]);
+    return result.rows[0] ?? null;
+  }
+
+  async findByProviderRunIdWithClient(
+    client: PoolClient,
+    provider: string,
+    providerRunId: string
+  ): Promise<CollectionJobAttemptRecord | null> {
+    const result = await client.query<CollectionJobAttemptRecord>(`
+      SELECT *
+      FROM collection_job_attempts
+      WHERE provider = $1 AND provider_run_id = $2
+    `, [provider, providerRunId]);
+    return result.rows[0] ?? null;
+  }
+
   async lockById(client: PoolClient, id: string): Promise<CollectionJobAttemptRecord | null> {
     const result = await client.query<CollectionJobAttemptRecord>(`
       SELECT * FROM collection_job_attempts WHERE id = $1 FOR UPDATE
@@ -135,6 +158,52 @@ export class CollectionJobAttemptRepository {
         AND lease_token = $2
         AND lease_expires_at > now()
         AND status = 'dispatching'
+      RETURNING *
+    `, [id, leaseToken, ...entries.map(([, value]) => value)]);
+    return result.rows[0] ?? null;
+  }
+
+  async claimProcessing(
+    client: PoolClient,
+    id: string,
+    leaseOwner: string,
+    leaseToken: string,
+    leaseExpiresAt: Date,
+    now: Date
+  ): Promise<CollectionJobAttemptRecord | null> {
+    const result = await client.query<CollectionJobAttemptRecord>(`
+      UPDATE collection_job_attempts
+      SET lease_owner = $2,
+          lease_token = $3,
+          lease_expires_at = $4,
+          heartbeat_at = $5,
+          processing_started_at = COALESCE(processing_started_at, $5),
+          processing_stage = COALESCE(processing_stage, 'provider_results')
+      WHERE id = $1
+        AND status = 'processing'
+        AND (next_action_at IS NULL OR next_action_at <= $5)
+        AND (lease_expires_at IS NULL OR lease_expires_at <= $5)
+      RETURNING *
+    `, [id, leaseOwner, leaseToken, leaseExpiresAt, now]);
+    return result.rows[0] ?? null;
+  }
+
+  async updateWithProcessingFence(
+    client: PoolClient,
+    id: string,
+    leaseToken: string,
+    updates: Partial<CollectionJobAttemptRecord>
+  ): Promise<CollectionJobAttemptRecord | null> {
+    const entries = Object.entries(updates);
+    if (entries.length === 0) throw new Error('Fenced update requires at least one field');
+    const assignments = entries.map(([key], index) => `"${key}" = $${index + 3}`);
+    const result = await client.query<CollectionJobAttemptRecord>(`
+      UPDATE collection_job_attempts
+      SET ${assignments.join(', ')}
+      WHERE id = $1
+        AND lease_token = $2
+        AND lease_expires_at > now()
+        AND status = 'processing'
       RETURNING *
     `, [id, leaseToken, ...entries.map(([, value]) => value)]);
     return result.rows[0] ?? null;
