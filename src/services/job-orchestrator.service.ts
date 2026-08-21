@@ -1,259 +1,157 @@
-import { getClient } from '../lib/db';
-import { CollectionJobRepository, CollectionJobRecord } from '../repositories/collection-job.repository';
-import { CollectorProvider } from '../collectors/types';
+import {
+  CollectionJobRepository,
+  type CollectionJobRecord,
+} from '../repositories/collection-job.repository';
+import type { CollectorProvider } from '../collectors/types';
 import { RawIngestionService } from './raw-ingestion.service';
 import { NormalizedIngestionService } from './normalized-ingestion.service';
+import { JobLifecycleService } from './job-lifecycle.service';
+import { normalizeDispatchError } from '../domain/provider-errors';
 import { createJobLogger } from '../lib/logger';
 
 export class JobOrchestratorService {
-  private jobRepo: CollectionJobRepository;
-  private collector: CollectorProvider;
-  private rawIngestion: RawIngestionService;
-  private normalizedIngestion: NormalizedIngestionService;
+  private readonly lifecycle: JobLifecycleService;
 
   constructor(
-    collector: CollectorProvider,
-    jobRepo = new CollectionJobRepository(),
-    rawIngestion = new RawIngestionService(),
-    normalizedIngestion = new NormalizedIngestionService()
+    private readonly collector: CollectorProvider,
+    private readonly jobRepo = new CollectionJobRepository(),
+    private readonly rawIngestion = new RawIngestionService(),
+    private readonly normalizedIngestion = new NormalizedIngestionService(),
+    lifecycle?: JobLifecycleService
   ) {
-    this.collector = collector;
-    this.jobRepo = jobRepo;
-    this.rawIngestion = rawIngestion;
-    this.normalizedIngestion = normalizedIngestion;
+    this.lifecycle = lifecycle ?? new JobLifecycleService(jobRepo);
   }
 
-  /**
-   * Dispatch a pending job to the collector provider.
-   */
+  /** Atomically claim a pending job, create its attempt, then call the provider. */
   async dispatchJob(jobId: string): Promise<CollectionJobRecord> {
     const log = createJobLogger(jobId);
     log.info('job.dispatch.start');
 
-    const job = await this.jobRepo.findById(jobId);
-    if (!job) {
-      throw new Error(`Job not found: ${jobId}`);
-    }
+    const existingJob = await this.jobRepo.findById(jobId);
+    if (!existingJob) throw new Error(`Job not found: ${jobId}`);
 
-    if (job.status !== 'pending') {
-      log.warn('job.dispatch.invalid_status', { currentStatus: job.status });
-      return job;
+    const claim = await this.lifecycle.claimDispatch(jobId, this.collector.provider);
+    if (!claim) {
+      const currentJob = await this.jobRepo.findById(jobId);
+      if (!currentJob) throw new Error(`Job not found after dispatch claim: ${jobId}`);
+      log.warn('job.dispatch.not_claimed', {
+        currentStatus: currentJob.status,
+        nextAttemptAt: currentJob.next_attempt_at,
+      });
+      return currentJob;
     }
 
     try {
-      // Trigger execution via collector provider
       const runResult = await this.collector.startRun({
         sourceType: 'instagram',
-        targetIdentifier: job.target_identifier || '',
-        jobType: job.job_type,
-        params: job.input_params,
-        jobId: job.id,
+        targetIdentifier: claim.job.target_identifier || '',
+        jobType: claim.job.job_type,
+        params: claim.job.input_params,
+        attemptId: claim.attempt.id,
       });
 
-      // Update state to dispatched
-      const updatedJob = await this.jobRepo.update(jobId, {
-        status: 'dispatched',
-        provider: this.collector.provider,
-        provider_run_id: runResult.providerRunId,
-        started_at: new Date(),
-        error_message: null,
+      const dispatchedJob = await this.lifecycle.markDispatched(
+        claim,
+        runResult.providerRunId,
+        { providerResponseProvider: runResult.provider }
+      );
+      log.info('job.dispatch.success', {
+        attemptId: claim.attempt.id,
+        attemptNumber: claim.attempt.attempt_number,
+        providerRunId: runResult.providerRunId,
       });
-
-      log.info('job.dispatch.success', { providerRunId: runResult.providerRunId });
-      return updatedJob;
-    } catch (err: any) {
-      log.error('job.dispatch.failed', { error: err.message });
-      return this.handleJobError(job, err);
+      return dispatchedJob;
+    } catch (error) {
+      const providerError = normalizeDispatchError(error);
+      log.error('job.dispatch.failed', {
+        attemptId: claim.attempt.id,
+        error: providerError.message,
+        errorCode: providerError.code,
+        dispatchOutcome: providerError.dispatchOutcome,
+      });
+      return this.lifecycle.handleDispatchError(claim, providerError);
     }
   }
 
-  /**
-   * Process webhook from collector indicating run completion.
-   * Locked with SELECT FOR UPDATE to prevent race conditions on duplicate deliveries.
-   */
+  /** Resolve and lock the immutable attempt before accepting any provider webhook. */
   async processWebhook(
     providerRunId: string,
     providerStatus: 'SUCCEEDED' | 'FAILED' | 'TIMED-OUT' | 'ABORTED' | string,
     errorMsg?: string
-  ): Promise<{ status: string; processed: boolean }> {
-    const provider = this.collector.provider;
-    
-    // Find job by provider reference
-    const job = await this.jobRepo.findByProviderRunId(provider, providerRunId);
-    if (!job) {
-      throw new Error(`No job found for provider ${provider} and runId ${providerRunId}`);
+  ): Promise<{ status: string; processed: boolean; reason?: string }> {
+    const transition = await this.lifecycle.handleWebhook(
+      this.collector.provider,
+      providerRunId,
+      providerStatus,
+      errorMsg
+    );
+    const log = createJobLogger(transition.job.id, {
+      attemptId: transition.attempt.id,
+      provider: this.collector.provider,
+      providerRunId,
+    });
+    log.info('job.webhook.received', { providerStatus, transition: transition.kind });
+
+    if (transition.kind === 'ignored') {
+      log.warn('job.webhook.ignored', { reason: transition.reason });
+      return {
+        status: transition.job.status,
+        processed: false,
+        reason: transition.reason,
+      };
+    }
+    if (transition.kind === 'failed') {
+      return { status: transition.job.status, processed: true };
     }
 
-    const log = createJobLogger(job.id, { provider, providerRunId });
-    log.info('job.webhook.received', { providerStatus });
-
-    const client = await getClient();
-    let lockedJob: CollectionJobRecord | null = null;
-
-    try {
-      await client.query('BEGIN');
-      
-      // Acquire row-level lock
-      lockedJob = await this.jobRepo.lockForUpdate(client, job.id);
-      if (!lockedJob) {
-        throw new Error(`Failed to lock job: ${job.id}`);
-      }
-
-      // Check idempotency: If already processing or completed, abort duplicate processing
-      if (
-        lockedJob.status === 'processing' ||
-        lockedJob.status === 'completed' ||
-        lockedJob.status === 'failed'
-      ) {
-        log.warn('job.webhook.ignored_duplicate', { currentStatus: lockedJob.status });
-        await client.query('COMMIT');
-        return { status: lockedJob.status, processed: false };
-      }
-
-      // If collector failed
-      if (providerStatus !== 'SUCCEEDED') {
-        await client.query('COMMIT'); // Commit lock before handling error (which may trigger retry/update)
-        const updated = await this.handleJobError(
-          lockedJob,
-          new Error(errorMsg || `Collector run failed with status: ${providerStatus}`),
-          providerStatus === 'TIMED-OUT' ? 'timeout' : 'provider_failure'
-        );
-        return { status: updated.status, processed: true };
-      }
-
-      // Success flow: Transition immediately to 'processing' to prevent concurrent webhook deliveries
-      await client.query(
-        `UPDATE collection_jobs SET status = 'processing', error_message = NULL WHERE id = $1`,
-        [lockedJob.id]
-      );
-      await client.query('COMMIT');
-    } catch (err: any) {
-      await client.query('ROLLBACK').catch(() => {});
-      log.error('job.webhook.lock_failed', { error: err.message });
-      throw err;
-    } finally {
-      client.release();
-    }
-
-    // Now, outside of database lock, proceed with full data ingestion (raw + normalized)
     try {
       log.info('job.processing.start_ingestion');
-
-      // 1. Fetch results from provider dataset
       const results = await this.collector.fetchResults(providerRunId);
-
-      // 2. Ingest raw items
       const rawSummary = await this.rawIngestion.ingestRawItems(
-        lockedJob.id,
-        lockedJob.source_id,
+        transition.job.id,
+        transition.job.source_id,
         results.items
       );
 
-      // 3. Ingest normalized items
-      const rawPayloadsForIngestion = results.items.map(item => {
-        // Mock the structure returned from repository select queries in ingestion
-        let externalId: string | null = null;
+      const rawPayloadsForIngestion = results.items.map((item) => {
         let contentType = 'unknown';
         if (item && typeof item === 'object') {
-          const rec = item as Record<string, any>;
-          if ('id' in rec) externalId = rec.id;
-          else if ('shortCode' in rec) externalId = rec.shortCode;
-
-          if ('biography' in rec) contentType = 'profile';
-          else if ('shortCode' in rec || 'caption' in rec) contentType = 'post';
-          else if ('text' in rec) contentType = 'comment';
+          const record = item as Record<string, unknown>;
+          if ('biography' in record) contentType = 'profile';
+          else if ('shortCode' in record || 'caption' in record) contentType = 'post';
+          else if ('text' in record) contentType = 'comment';
         }
-        return {
-          contentType,
-          payload: item,
-        };
+        return { contentType, payload: item };
       });
 
       const normalizedSummary = await this.normalizedIngestion.ingestJobPayloads(
-        lockedJob.id,
-        lockedJob.source_id,
+        transition.job.id,
+        transition.job.source_id,
         rawPayloadsForIngestion
       );
-
-      // 4. Update job to completed
-      const finalJob = await this.jobRepo.update(lockedJob.id, {
-        status: 'completed',
-        completed_at: new Date(),
-        result_summary: {
-          rawReceived: rawSummary.totalReceived,
-          rawCreated: rawSummary.totalCreated,
-          rawSkipped: rawSummary.totalSkipped,
-          rawFailed: rawSummary.totalFailed,
-          actorsProcessed: normalizedSummary.actorsProcessed,
-          contentsProcessed: normalizedSummary.contentsProcessed,
-          interactionsProcessed: normalizedSummary.interactionsProcessed,
-        },
-      });
-
+      const resultSummary = {
+        rawReceived: rawSummary.totalReceived,
+        rawCreated: rawSummary.totalCreated,
+        rawSkipped: rawSummary.totalSkipped,
+        rawFailed: rawSummary.totalFailed,
+        actorsProcessed: normalizedSummary.actorsProcessed,
+        contentsProcessed: normalizedSummary.contentsProcessed,
+        interactionsProcessed: normalizedSummary.interactionsProcessed,
+      };
+      const finalJob = await this.lifecycle.completeProcessing(
+        transition.attempt.id,
+        resultSummary
+      );
       log.info('job.processing.completed', { summary: finalJob.result_summary });
-      return { status: 'completed', processed: true };
-    } catch (err: any) {
-      log.error('job.processing.failed', { error: err.message });
-      const finalJob = await this.jobRepo.update(lockedJob.id, {
-        status: 'failed',
-        completed_at: new Date(),
-        error_message: `Ingestion failed: ${err.message}`,
-      });
-      return { status: 'failed', processed: true };
+      return { status: finalJob.status, processed: true };
+    } catch (error) {
+      const normalizedError = error instanceof Error ? error : new Error(String(error));
+      log.error('job.processing.failed', { error: normalizedError.message });
+      const finalJob = await this.lifecycle.failProcessing(
+        transition.attempt.id,
+        normalizedError
+      );
+      return { status: finalJob.status, processed: true };
     }
-  }
-
-  /**
-   * Decide if an error is retryable (timeout, rate limit 429, or 5xx server issues).
-   */
-  private isRetryable(errorType: string, message: string): boolean {
-    const msg = message.toLowerCase();
-    return (
-      errorType === 'timeout' ||
-      msg.includes('timeout') ||
-      msg.includes('rate limit') ||
-      msg.includes('429') ||
-      msg.includes('500') ||
-      msg.includes('502') ||
-      msg.includes('503') ||
-      msg.includes('504')
-    );
-  }
-
-  /**
-   * Handle errors during dispatch or webhook failure.
-   * Increments retry count and sets back to pending if retryable, otherwise sets to failed.
-   */
-  private async handleJobError(
-    job: CollectionJobRecord,
-    error: Error,
-    errorType = 'unknown'
-  ): Promise<CollectionJobRecord> {
-    const log = createJobLogger(job.id);
-    const retryable = this.isRetryable(errorType, error.message);
-
-    if (retryable && job.retry_count < job.max_retries) {
-      const nextRetry = job.retry_count + 1;
-      log.warn('job.retry.scheduled', { attempt: nextRetry, max: job.max_retries });
-
-      return this.jobRepo.update(job.id, {
-        status: 'pending',
-        retry_count: nextRetry,
-        error_message: `Attempt ${job.retry_count} failed: ${error.message}`,
-      });
-    }
-
-    // Fatal or exhausted retries
-    log.error('job.run.terminated_failed', {
-      error: error.message,
-      retryCount: job.retry_count,
-      maxRetries: job.max_retries,
-    });
-
-    return this.jobRepo.update(job.id, {
-      status: 'failed',
-      completed_at: new Date(),
-      error_message: error.message,
-    });
   }
 }

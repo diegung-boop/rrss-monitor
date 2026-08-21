@@ -83,7 +83,7 @@ describe('ApifyCollector Client', () => {
     );
   });
 
-  it('should include the job id as the webhook idempotency key when provided', async () => {
+  it('should include the attempt id as the webhook idempotency key when provided', async () => {
     mockCall.mockResolvedValue({ id: 'run-id-124' });
 
     const collector = new ApifyCollector();
@@ -91,11 +91,11 @@ describe('ApifyCollector Client', () => {
       sourceType: 'instagram',
       targetIdentifier: 'politicox',
       jobType: 'posts',
-      jobId: 'job-abc-123',
+      attemptId: 'attempt-abc-123',
     });
 
     const [, options] = mockCall.mock.calls[0];
-    expect(options.webhooks[0].idempotencyKey).toBe('job-abc-123');
+    expect(options.webhooks[0].idempotencyKey).toBe('attempt-abc-123');
   });
 
   it('should throw when dispatching an async run without webhook configuration', async () => {

@@ -59,7 +59,7 @@ export async function POST(request: Request) {
     const result = await orchestrator.processWebhook(actorRunId, providerStatus);
     return NextResponse.json(result, { status: 200 });
   } catch (err: any) {
-    if (typeof err?.message === 'string' && err.message.startsWith('No job found for provider')) {
+    if (typeof err?.message === 'string' && err.message.startsWith('No attempt found for provider')) {
       return NextResponse.json({ error: 'Not Found', message: err.message }, { status: 404 });
     }
 

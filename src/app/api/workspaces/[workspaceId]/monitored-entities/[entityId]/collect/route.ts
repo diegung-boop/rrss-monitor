@@ -92,7 +92,7 @@ export async function POST(
          WHERE workspace_id = $1 
            AND source_id = $2 
            AND target_identifier = $3 
-           AND status IN ('pending', 'dispatched', 'running', 'processing') 
+           AND status IN ('pending', 'dispatching', 'dispatched', 'running', 'processing')
          LIMIT 1`,
          [workspaceId, sourceId, platformIdentifier]
       );

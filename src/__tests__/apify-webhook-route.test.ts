@@ -7,6 +7,7 @@ import { ApifyCollector } from '../collectors/apify/client';
 const WEBHOOK_SECRET = 'test-webhook-secret-999';
 
 describe('Apify Webhook Route', () => {
+  vi.setConfig({ testTimeout: 30_000 });
   let orgId: string;
   let workspaceId: string;
   let sourceId: string;
@@ -42,11 +43,17 @@ describe('Apify Webhook Route', () => {
       job_type: 'posts',
       target_identifier: targetIdentifier,
     });
-    return jobRepo.update(job.id, {
+    const dispatched = await jobRepo.update(job.id, {
       status: 'dispatched',
       provider: 'apify',
       provider_run_id: providerRunId,
     });
+    await query(`
+      INSERT INTO collection_job_attempts (
+        collection_job_id, attempt_number, status, provider, provider_run_id, dispatched_at
+      ) VALUES ($1, 1, 'dispatched', 'apify', $2, now())
+    `, [job.id, providerRunId]);
+    return dispatched;
   }
 
   function webhookRequest(actorRunId: string, status: string, secret: string | null = WEBHOOK_SECRET) {

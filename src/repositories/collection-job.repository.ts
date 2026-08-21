@@ -92,9 +92,18 @@ export class CollectionJobRepository {
    * Update job properties.
    */
   async update(id: string, updates: Partial<CollectionJobRecord>): Promise<CollectionJobRecord> {
+    return this.updateWithClient(null, id, updates);
+  }
+
+  async updateWithClient(
+    client: any | null,
+    id: string,
+    updates: Partial<CollectionJobRecord>
+  ): Promise<CollectionJobRecord> {
+    const execute = client?.query.bind(client) ?? query;
     const keys = Object.keys(updates);
     if (keys.length === 0) {
-      const res = await query<CollectionJobRecord>('SELECT * FROM collection_jobs WHERE id = $1', [id]);
+      const res = await execute('SELECT * FROM collection_jobs WHERE id = $1', [id]);
       return res.rows[0];
     }
 
@@ -107,7 +116,7 @@ export class CollectionJobRepository {
     `;
 
     const values = [id, ...keys.map(k => (updates as any)[k])];
-    const res = await query<CollectionJobRecord>(sql, values);
+    const res = await execute(sql, values);
     return res.rows[0];
   }
 }
