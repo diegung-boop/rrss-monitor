@@ -107,6 +107,7 @@ describe('M7-B job lifecycle', () => {
     const events = await eventRepo.findByJobId(job.id);
     expect(events.map((event) => event.event_type)).toEqual([
       'attempt.dispatch_claimed',
+      'attempt.dispatch_call_started',
       'attempt.dispatched',
     ]);
   });

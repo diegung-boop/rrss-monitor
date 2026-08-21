@@ -1,8 +1,8 @@
-import crypto from 'node:crypto';
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import { getEnv } from '../../../../lib/env';
 import { getOrchestratorInstance } from '../../../../lib/orchestrator';
+import { timingSafeEqualStrings } from '../../../../lib/secret';
 
 /**
  * Minimal shape of Apify's webhook payload. We only need eventData.actorRunId and
@@ -18,16 +18,6 @@ const ApifyWebhookPayloadSchema = z.object({
   }).passthrough(),
 }).passthrough();
 
-function isValidSecret(receivedHeader: string | null, expectedSecret: string | undefined): boolean {
-  if (!receivedHeader || !expectedSecret) return false;
-
-  const received = Buffer.from(receivedHeader);
-  const expected = Buffer.from(expectedSecret);
-  if (received.length !== expected.length) return false;
-
-  return crypto.timingSafeEqual(received, expected);
-}
-
 /**
  * Thin HTTP adapter for Apify's webhook. All idempotency and ingestion logic
  * lives in JobOrchestratorService.processWebhook — this route only authenticates
@@ -35,7 +25,7 @@ function isValidSecret(receivedHeader: string | null, expectedSecret: string | u
  */
 export async function POST(request: Request) {
   const receivedSecret = request.headers.get('x-webhook-secret');
-  if (!isValidSecret(receivedSecret, getEnv().APIFY_WEBHOOK_SECRET)) {
+  if (!timingSafeEqualStrings(receivedSecret, getEnv().APIFY_WEBHOOK_SECRET)) {
     return NextResponse.json({ error: 'Unauthorized', message: 'Invalid or missing webhook secret.' }, { status: 401 });
   }
 

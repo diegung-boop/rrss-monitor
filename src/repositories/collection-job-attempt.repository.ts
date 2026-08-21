@@ -208,4 +208,25 @@ export class CollectionJobAttemptRepository {
     `, [id, leaseToken, ...entries.map(([, value]) => value)]);
     return result.rows[0] ?? null;
   }
+
+  async updateWithReconciliationFence(
+    client: PoolClient,
+    id: string,
+    leaseToken: string,
+    updates: Partial<CollectionJobAttemptRecord>
+  ): Promise<CollectionJobAttemptRecord | null> {
+    const entries = Object.entries(updates);
+    if (entries.length === 0) throw new Error('Fenced update requires at least one field');
+    const assignments = entries.map(([key], index) => `"${key}" = $${index + 3}`);
+    const result = await client.query<CollectionJobAttemptRecord>(`
+      UPDATE collection_job_attempts
+      SET ${assignments.join(', ')}
+      WHERE id = $1
+        AND lease_token = $2
+        AND lease_expires_at > now()
+        AND status IN ('dispatched', 'running')
+      RETURNING *
+    `, [id, leaseToken, ...entries.map(([, value]) => value)]);
+    return result.rows[0] ?? null;
+  }
 }

@@ -5,7 +5,11 @@ import {
 import type { CollectorProvider } from '../collectors/types';
 import { RawIngestionService } from './raw-ingestion.service';
 import { NormalizedIngestionService } from './normalized-ingestion.service';
-import { JobLifecycleService } from './job-lifecycle.service';
+import {
+  JobLifecycleService,
+  type DispatchClaim,
+  type ProcessingClaim,
+} from './job-lifecycle.service';
 import { normalizeDispatchError } from '../domain/provider-errors';
 import {
   DurableProcessingError,
@@ -51,35 +55,43 @@ export class JobOrchestratorService {
       return currentJob;
     }
 
+    return this.dispatchClaim(claim);
+  }
+
+  /** Execute a pre-claimed attempt; used by both manual dispatch and workers. */
+  async dispatchClaim(claim: DispatchClaim): Promise<CollectionJobRecord> {
+    const log = createJobLogger(claim.job.id);
+    const startedClaim = await this.lifecycle.markDispatchCallStarted(claim);
+
     try {
       const runResult = await this.collector.startRun({
         sourceType: 'instagram',
-        targetIdentifier: claim.job.target_identifier || '',
-        jobType: claim.job.job_type,
-        params: claim.job.input_params,
-        attemptId: claim.attempt.id,
+        targetIdentifier: startedClaim.job.target_identifier || '',
+        jobType: startedClaim.job.job_type,
+        params: startedClaim.job.input_params,
+        attemptId: startedClaim.attempt.id,
       });
 
       const dispatchedJob = await this.lifecycle.markDispatched(
-        claim,
+        startedClaim,
         runResult.providerRunId,
         { providerResponseProvider: runResult.provider }
       );
       log.info('job.dispatch.success', {
-        attemptId: claim.attempt.id,
-        attemptNumber: claim.attempt.attempt_number,
+        attemptId: startedClaim.attempt.id,
+        attemptNumber: startedClaim.attempt.attempt_number,
         providerRunId: runResult.providerRunId,
       });
       return dispatchedJob;
     } catch (error) {
       const providerError = normalizeDispatchError(error);
       log.error('job.dispatch.failed', {
-        attemptId: claim.attempt.id,
+        attemptId: startedClaim.attempt.id,
         error: providerError.message,
         errorCode: providerError.code,
         dispatchOutcome: providerError.dispatchOutcome,
       });
-      return this.lifecycle.handleDispatchError(claim, providerError);
+      return this.lifecycle.handleDispatchError(startedClaim, providerError);
     }
   }
 
@@ -134,6 +146,13 @@ export class JobOrchestratorService {
       };
     }
 
+    return this.resumeProcessingClaim(claim);
+  }
+
+  async resumeProcessingClaim(
+    initialClaim: ProcessingClaim
+  ): Promise<{ status: string; processed: boolean; reason?: string }> {
+    let claim = initialClaim;
     const log = createJobLogger(claim.job.id, {
       attemptId: claim.attempt.id,
       provider: claim.attempt.provider,

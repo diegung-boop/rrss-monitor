@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import type { PoolClient } from 'pg';
 import { getClient } from '../lib/db';
 import { maximumAttempts, type CollectionJobAttemptRecord } from '../domain/job-lifecycle';
 import { nextAttemptAt } from '../domain/job-retry';
@@ -14,6 +15,7 @@ import {
 import { CollectionJobAttemptRepository } from '../repositories/collection-job-attempt.repository';
 import { CollectionJobEventRepository } from '../repositories/collection-job-event.repository';
 import type { DurableProcessingError } from '../domain/raw-processing';
+import { CollectionJobWorkerRepository } from '../repositories/collection-job-worker.repository';
 
 export interface DispatchClaim {
   job: CollectionJobRecord;
@@ -31,6 +33,17 @@ export interface ProcessingRetryResult {
   job: CollectionJobRecord;
   attempt: CollectionJobAttemptRecord;
   retryScheduled: boolean;
+}
+
+export interface DispatchRecoveryResult {
+  claims: DispatchClaim[];
+  quarantined: number;
+}
+
+export interface ProviderReconciliationClaim {
+  job: CollectionJobRecord;
+  attempt: CollectionJobAttemptRecord;
+  leaseToken: string;
 }
 
 export type WebhookTransition =
@@ -58,6 +71,10 @@ export interface JobLifecycleOptions {
   dispatchLeaseMs?: number;
   processingLeaseMs?: number;
   maxProcessingRetries?: number;
+  providerPollIntervalMs?: number;
+  providerReconcileGraceMs?: number;
+  reconciliationLeaseMs?: number;
+  maxReconciliationFailures?: number;
   now?: () => Date;
 }
 
@@ -67,7 +84,12 @@ export class JobLifecycleService {
   private readonly dispatchLeaseMs: number;
   private readonly processingLeaseMs: number;
   private readonly maxProcessingRetries: number;
+  private readonly providerPollIntervalMs: number;
+  private readonly providerReconcileGraceMs: number;
+  private readonly reconciliationLeaseMs: number;
+  private readonly maxReconciliationFailures: number;
   private readonly now: () => Date;
+  private readonly workerRepo = new CollectionJobWorkerRepository();
 
   constructor(
     private readonly jobRepo = new CollectionJobRepository(),
@@ -78,6 +100,10 @@ export class JobLifecycleService {
     this.dispatchLeaseMs = options.dispatchLeaseMs ?? 2 * 60_000;
     this.processingLeaseMs = options.processingLeaseMs ?? 5 * 60_000;
     this.maxProcessingRetries = options.maxProcessingRetries ?? 3;
+    this.providerPollIntervalMs = options.providerPollIntervalMs ?? 60_000;
+    this.providerReconcileGraceMs = options.providerReconcileGraceMs ?? 2 * 60_000;
+    this.reconciliationLeaseMs = options.reconciliationLeaseMs ?? 60_000;
+    this.maxReconciliationFailures = options.maxReconciliationFailures ?? 5;
     this.now = options.now ?? (() => new Date());
   }
 
@@ -94,78 +120,41 @@ export class JobLifecycleService {
       const job = await this.jobRepo.lockForUpdate(client, jobId);
       if (!job) throw new Error(`Job not found: ${jobId}`);
 
-      const now = this.now();
-      if (
-        job.status !== 'pending'
-        || (job.next_attempt_at && new Date(job.next_attempt_at).getTime() > now.getTime())
-      ) {
-        await client.query('COMMIT');
-        return null;
-      }
-
-      const attemptNumber = await this.attemptRepo.nextAttemptNumber(client, job.id);
-      if (attemptNumber > maximumAttempts(job.max_retries)) {
-        const failedJob = await this.jobRepo.updateWithClient(client, job.id, {
-          status: 'failed',
-          completed_at: now,
-          last_transition_at: now,
-          terminal_reason_code: 'retry_budget_exhausted',
-          next_attempt_at: null,
-          error_message: 'Retry budget exhausted before dispatch claim',
-        });
-        await this.eventRepo.insert({
-          collectionJobId: job.id,
-          eventType: 'job.retry_budget_exhausted',
-          eventKey: `job:${job.id}:retry-budget-exhausted`,
-          stage: 'dispatch',
-          fromStatus: job.status,
-          toStatus: failedJob.status,
-          details: { attemptNumber, maximumAttempts: maximumAttempts(job.max_retries) },
-        }, client);
-        await client.query('COMMIT');
-        return null;
-      }
-
-      const leaseToken = randomUUID();
-      const leaseExpiresAt = new Date(now.getTime() + this.dispatchLeaseMs);
-      const attempt = await this.attemptRepo.create(client, {
-        collectionJobId: job.id,
-        attemptNumber,
-        status: 'dispatching',
-        provider,
-        leaseOwner,
-        leaseToken,
-        leaseExpiresAt,
-        dispatchStartedAt: now,
-      });
-      const updatedJob = await this.jobRepo.updateWithClient(client, job.id, {
-        status: 'dispatching',
-        provider,
-        provider_run_id: null,
-        next_attempt_at: null,
-        started_at: job.started_at ?? now,
-        completed_at: null,
-        last_transition_at: now,
-        terminal_reason_code: null,
-        error_message: null,
-      });
-      await this.eventRepo.insert({
-        collectionJobId: job.id,
-        attemptId: attempt.id,
-        eventType: 'attempt.dispatch_claimed',
-        eventKey: `attempt:${attempt.id}:dispatch-claimed`,
-        stage: 'dispatch',
-        fromStatus: job.status,
-        toStatus: updatedJob.status,
-        details: {
-          attemptNumber,
-          provider,
-          leaseOwner,
-          leaseExpiresAt: leaseExpiresAt.toISOString(),
-        },
-      }, client);
+      const claim = await this.claimLockedDispatch(client, job, provider, leaseOwner, this.now());
       await client.query('COMMIT');
-      return { job: updatedJob, attempt, leaseToken };
+      return claim;
+    } catch (error) {
+      await client.query('ROLLBACK').catch((): undefined => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async claimDispatchBatch(
+    provider: string,
+    limit: number,
+    leaseOwner = `worker-dispatch:${process.pid}:${randomUUID()}`,
+    workspaceIds?: string[]
+  ): Promise<DispatchClaim[]> {
+    if (!provider) throw new Error('A known provider is required before claiming dispatch work');
+    const client = await getClient();
+    try {
+      await client.query('BEGIN');
+      const jobs = await this.workerRepo.lockEligiblePendingJobs(
+        client,
+        provider,
+        limit,
+        workspaceIds
+      );
+      const now = this.now();
+      const claims: DispatchClaim[] = [];
+      for (const job of jobs) {
+        const claim = await this.claimLockedDispatch(client, job, provider, leaseOwner, now);
+        if (claim) claims.push(claim);
+      }
+      await client.query('COMMIT');
+      return claims;
     } catch (error) {
       await client.query('ROLLBACK').catch((): undefined => undefined);
       throw error;
@@ -184,6 +173,10 @@ export class JobLifecycleService {
     try {
       await client.query('BEGIN');
       const now = this.now();
+      const lockedJob = await this.jobRepo.lockForUpdate(client, claim.job.id);
+      if (!lockedJob || lockedJob.status !== 'dispatching') {
+        throw new StaleLeaseError(claim.attempt.id);
+      }
       const attempt = await this.attemptRepo.updateWithDispatchFence(
         client,
         claim.attempt.id,
@@ -193,19 +186,16 @@ export class JobLifecycleService {
           provider_run_id: providerRunId,
           provider_status: 'RUNNING',
           dispatched_at: now,
+          next_action_at: new Date(now.getTime() + this.providerPollIntervalMs),
           lease_owner: null,
           lease_token: null,
           lease_expires_at: null,
           heartbeat_at: null,
-          provider_metadata: details,
+          provider_metadata: { ...claim.attempt.provider_metadata, ...details },
         }
       );
       if (!attempt) throw new StaleLeaseError(claim.attempt.id);
 
-      const lockedJob = await this.jobRepo.lockForUpdate(client, claim.job.id);
-      if (!lockedJob || lockedJob.status !== 'dispatching') {
-        throw new StaleLeaseError(claim.attempt.id);
-      }
       const job = await this.jobRepo.updateWithClient(client, claim.job.id, {
         status: 'dispatched',
         provider: attempt.provider,
@@ -233,6 +223,47 @@ export class JobLifecycleService {
     }
   }
 
+  /** Durable marker separating a safe pre-call crash from ambiguous dispatch. */
+  async markDispatchCallStarted(claim: DispatchClaim): Promise<DispatchClaim> {
+    const client = await getClient();
+    try {
+      await client.query('BEGIN');
+      const now = this.now();
+      const job = await this.jobRepo.lockForUpdate(client, claim.job.id);
+      if (!job || job.status !== 'dispatching') throw new StaleLeaseError(claim.attempt.id);
+      const attempt = await this.attemptRepo.updateWithDispatchFence(
+        client,
+        claim.attempt.id,
+        claim.leaseToken,
+        {
+          metadata: {
+            ...claim.attempt.metadata,
+            dispatchCallStartedAt: now.toISOString(),
+          },
+          heartbeat_at: now,
+        }
+      );
+      if (!attempt) throw new StaleLeaseError(claim.attempt.id);
+      await this.eventRepo.insert({
+        collectionJobId: job.id,
+        attemptId: attempt.id,
+        eventType: 'attempt.dispatch_call_started',
+        eventKey: `attempt:${attempt.id}:dispatch-call-started`,
+        stage: 'dispatch',
+        fromStatus: 'dispatching',
+        toStatus: 'dispatching',
+        details: { leaseOwner: attempt.lease_owner },
+      }, client);
+      await client.query('COMMIT');
+      return { job, attempt, leaseToken: claim.leaseToken };
+    } catch (error) {
+      await client.query('ROLLBACK').catch((): undefined => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
   async handleDispatchError(
     claim: DispatchClaim,
     error: ProviderError
@@ -248,6 +279,8 @@ export class JobLifecycleService {
     try {
       await client.query('BEGIN');
       const now = this.now();
+      const lockedJob = await this.jobRepo.lockForUpdate(client, claim.job.id);
+      if (!lockedJob) throw new Error(`Job not found: ${claim.job.id}`);
       const lockedAttempt = await this.attemptRepo.lockById(client, claim.attempt.id);
       if (
         !lockedAttempt
@@ -258,9 +291,6 @@ export class JobLifecycleService {
       ) {
         throw new StaleLeaseError(claim.attempt.id);
       }
-      const lockedJob = await this.jobRepo.lockForUpdate(client, claim.job.id);
-      if (!lockedJob) throw new Error(`Job not found: ${claim.job.id}`);
-
       const safeToRetry = error.dispatchOutcome === 'not_created' && error.retryable;
       const retryAvailable = claim.attempt.attempt_number <= lockedJob.max_retries;
       const scheduleRetry = safeToRetry && retryAvailable;
@@ -329,6 +359,295 @@ export class JobLifecycleService {
       }, client);
       await client.query('COMMIT');
       return job;
+    } catch (caught) {
+      await client.query('ROLLBACK').catch((): undefined => undefined);
+      throw caught;
+    } finally {
+      client.release();
+    }
+  }
+
+  async recoverExpiredDispatching(
+    provider: string,
+    limit: number,
+    leaseOwner = `worker-dispatch-recovery:${process.pid}:${randomUUID()}`,
+    workspaceIds?: string[]
+  ): Promise<DispatchRecoveryResult> {
+    const client = await getClient();
+    try {
+      await client.query('BEGIN');
+      const candidates = await this.workerRepo.lockExpiredDispatching(
+        client,
+        provider,
+        limit,
+        workspaceIds
+      );
+      const now = this.now();
+      const claims: DispatchClaim[] = [];
+      let quarantined = 0;
+      for (const candidate of candidates) {
+        const job = await this.jobRepo.lockForUpdate(client, candidate.jobId);
+        const attempt = await this.attemptRepo.lockById(client, candidate.attemptId);
+        if (!job || !attempt || job.status !== 'dispatching' || attempt.status !== 'dispatching') {
+          continue;
+        }
+
+        if (attempt.metadata?.dispatchCallStartedAt) {
+          const failedAttempt = await this.attemptRepo.update(client, attempt.id, {
+            status: 'failed',
+            completed_at: now,
+            failure_stage: 'dispatch',
+            failure_code: 'dispatch_ambiguous',
+            error_message: 'Dispatch worker crashed after the provider call started; automatic redispatch is unsafe',
+            retryable: false,
+            next_action_at: null,
+            lease_owner: null,
+            lease_token: null,
+            lease_expires_at: null,
+            heartbeat_at: null,
+          });
+          const failedJob = await this.jobRepo.updateWithClient(client, job.id, {
+            status: 'failed',
+            completed_at: now,
+            next_attempt_at: null,
+            last_transition_at: now,
+            terminal_reason_code: 'dispatch_ambiguous',
+            error_message: failedAttempt.error_message,
+          });
+          await this.eventRepo.insert({
+            collectionJobId: job.id,
+            attemptId: attempt.id,
+            eventType: 'attempt.dispatch_ambiguous_recovered',
+            eventKey: `attempt:${attempt.id}:dispatch-ambiguous-recovered`,
+            stage: 'dispatch',
+            fromStatus: 'dispatching',
+            toStatus: failedJob.status,
+            details: { dispatchCallStartedAt: attempt.metadata.dispatchCallStartedAt },
+          }, client);
+          quarantined += 1;
+          continue;
+        }
+
+        const leaseToken = randomUUID();
+        const leaseExpiresAt = new Date(now.getTime() + this.dispatchLeaseMs);
+        const recoveredAttempt = await this.attemptRepo.update(client, attempt.id, {
+          lease_owner: leaseOwner,
+          lease_token: leaseToken,
+          lease_expires_at: leaseExpiresAt,
+          heartbeat_at: now,
+          metadata: {
+            ...attempt.metadata,
+            dispatchRecoveryCount: Number(attempt.metadata?.dispatchRecoveryCount ?? 0) + 1,
+          },
+        });
+        await this.eventRepo.insert({
+          collectionJobId: job.id,
+          attemptId: attempt.id,
+          eventType: 'attempt.dispatch_claim_recovered',
+          eventKey: `attempt:${attempt.id}:dispatch-recovered:${leaseToken}`,
+          stage: 'dispatch',
+          fromStatus: 'dispatching',
+          toStatus: 'dispatching',
+          details: { leaseOwner, leaseExpiresAt: leaseExpiresAt.toISOString() },
+        }, client);
+        claims.push({ job, attempt: recoveredAttempt, leaseToken });
+      }
+      await client.query('COMMIT');
+      return { claims, quarantined };
+    } catch (error) {
+      await client.query('ROLLBACK').catch((): undefined => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async claimProviderReconciliationBatch(
+    provider: string,
+    limit: number,
+    leaseOwner = `worker-reconciliation:${process.pid}:${randomUUID()}`,
+    workspaceIds?: string[]
+  ): Promise<ProviderReconciliationClaim[]> {
+    const client = await getClient();
+    try {
+      await client.query('BEGIN');
+      const now = this.now();
+      const cutoff = new Date(now.getTime() - this.providerReconcileGraceMs);
+      const candidates = await this.workerRepo.lockProviderReconciliation(
+        client,
+        provider,
+        cutoff,
+        limit,
+        workspaceIds
+      );
+      const claims: ProviderReconciliationClaim[] = [];
+      for (const candidate of candidates) {
+        const job = await this.jobRepo.lockForUpdate(client, candidate.jobId);
+        const attempt = await this.attemptRepo.lockById(client, candidate.attemptId);
+        if (!job || !attempt || !attempt.provider_run_id) continue;
+        const leaseToken = randomUUID();
+        const leaseExpiresAt = new Date(now.getTime() + this.reconciliationLeaseMs);
+        const claimedAttempt = await this.attemptRepo.update(client, attempt.id, {
+          lease_owner: leaseOwner,
+          lease_token: leaseToken,
+          lease_expires_at: leaseExpiresAt,
+          heartbeat_at: now,
+        });
+        await this.eventRepo.insert({
+          collectionJobId: job.id,
+          attemptId: attempt.id,
+          eventType: 'attempt.reconciliation_claimed',
+          eventKey: `attempt:${attempt.id}:reconciliation-claimed:${leaseToken}`,
+          stage: 'provider_status',
+          fromStatus: attempt.status,
+          toStatus: attempt.status,
+          details: { leaseOwner, leaseExpiresAt: leaseExpiresAt.toISOString() },
+        }, client);
+        claims.push({ job, attempt: claimedAttempt, leaseToken });
+      }
+      await client.query('COMMIT');
+      return claims;
+    } catch (error) {
+      await client.query('ROLLBACK').catch((): undefined => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async recordProviderActive(
+    claim: ProviderReconciliationClaim,
+    providerStatus: 'pending' | 'running'
+  ): Promise<CollectionJobRecord> {
+    const client = await getClient();
+    try {
+      await client.query('BEGIN');
+      const now = this.now();
+      const job = await this.jobRepo.lockForUpdate(client, claim.job.id);
+      if (!job || !['dispatched', 'running'].includes(job.status)) {
+        throw new StaleLeaseError(claim.attempt.id);
+      }
+      const remainsRunning = claim.attempt.status === 'running' || providerStatus === 'running';
+      const attemptStatus = remainsRunning ? 'running' : 'dispatched';
+      const attempt = await this.attemptRepo.updateWithReconciliationFence(
+        client,
+        claim.attempt.id,
+        claim.leaseToken,
+        {
+          status: attemptStatus,
+          provider_status: providerStatus.toUpperCase(),
+          provider_started_at: remainsRunning ? (claim.attempt.provider_started_at ?? now) : null,
+          next_action_at: new Date(now.getTime() + this.providerPollIntervalMs),
+          failure_stage: null,
+          failure_code: null,
+          error_message: null,
+          retryable: null,
+          lease_owner: null,
+          lease_token: null,
+          lease_expires_at: null,
+          heartbeat_at: null,
+        }
+      );
+      if (!attempt) throw new StaleLeaseError(claim.attempt.id);
+      const updatedJob = await this.jobRepo.updateWithClient(client, job.id, {
+        status: remainsRunning ? 'running' : 'dispatched',
+        last_transition_at: remainsRunning && job.status !== 'running' ? now : job.last_transition_at,
+        error_message: null,
+      });
+      await this.eventRepo.insert({
+        collectionJobId: job.id,
+        attemptId: attempt.id,
+        eventType: remainsRunning ? 'attempt.provider_running' : 'attempt.provider_pending',
+        eventKey: `attempt:${attempt.id}:provider-active:${attemptStatus}`,
+        stage: 'provider_status',
+        fromStatus: claim.attempt.status,
+        toStatus: attempt.status,
+        details: { providerStatus, nextActionAt: attempt.next_action_at?.toISOString() },
+      }, client);
+      await client.query('COMMIT');
+      return updatedJob;
+    } catch (error) {
+      await client.query('ROLLBACK').catch((): undefined => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async handleReconciliationError(
+    claim: ProviderReconciliationClaim,
+    error: Error
+  ): Promise<{ job: CollectionJobRecord; terminal: boolean }> {
+    const client = await getClient();
+    try {
+      await client.query('BEGIN');
+      const now = this.now();
+      const job = await this.jobRepo.lockForUpdate(client, claim.job.id);
+      if (!job) throw new Error(`Job not found: ${claim.job.id}`);
+      const failureCount = Number(claim.attempt.metadata?.reconciliationFailureCount ?? 0) + 1;
+      const terminal = failureCount > this.maxReconciliationFailures;
+      const nextActionAt = terminal ? null : nextAttemptAt(job.id, failureCount, now);
+      const attempt = await this.attemptRepo.updateWithReconciliationFence(
+        client,
+        claim.attempt.id,
+        claim.leaseToken,
+        terminal
+          ? {
+              status: 'failed',
+              completed_at: now,
+              failure_stage: 'provider_status',
+              failure_code: 'provider_reconciliation_exhausted',
+              error_message: error.message,
+              retryable: false,
+              next_action_at: null,
+              lease_owner: null,
+              lease_token: null,
+              lease_expires_at: null,
+              heartbeat_at: null,
+              metadata: { ...claim.attempt.metadata, reconciliationFailureCount: failureCount },
+            }
+          : {
+              failure_stage: 'provider_status',
+              failure_code: 'provider_reconciliation_failed',
+              error_message: error.message,
+              retryable: true,
+              next_action_at: nextActionAt,
+              lease_owner: null,
+              lease_token: null,
+              lease_expires_at: null,
+              heartbeat_at: null,
+              metadata: { ...claim.attempt.metadata, reconciliationFailureCount: failureCount },
+            }
+      );
+      if (!attempt) throw new StaleLeaseError(claim.attempt.id);
+      const updatedJob = await this.jobRepo.updateWithClient(client, job.id, terminal
+        ? {
+            status: 'failed',
+            completed_at: now,
+            last_transition_at: now,
+            terminal_reason_code: 'provider_reconciliation_exhausted',
+            error_message: error.message,
+          }
+        : {
+            error_message: `Provider reconciliation retry ${failureCount}: ${error.message}`,
+          });
+      await this.eventRepo.insert({
+        collectionJobId: job.id,
+        attemptId: attempt.id,
+        eventType: terminal ? 'attempt.reconciliation_failed' : 'attempt.reconciliation_retry_scheduled',
+        eventKey: `attempt:${attempt.id}:reconciliation-failure:${failureCount}`,
+        stage: 'provider_status',
+        fromStatus: claim.attempt.status,
+        toStatus: updatedJob.status,
+        details: {
+          error: error.message,
+          failureCount,
+          maximumFailures: this.maxReconciliationFailures,
+          nextActionAt: nextActionAt?.toISOString() ?? null,
+        },
+      }, client);
+      await client.query('COMMIT');
+      return { job: updatedJob, terminal };
     } catch (caught) {
       await client.query('ROLLBACK').catch((): undefined => undefined);
       throw caught;
@@ -461,6 +780,9 @@ export class JobLifecycleService {
         provider_finished_at: now,
         processing_started_at: attempt.processing_started_at ?? now,
         processing_stage: 'legacy_ingestion',
+        // Ready immediately, while remaining discoverable through the partial
+        // next_action index if this request crashes before acquiring processing.
+        next_action_at: now,
         lease_owner: null,
         lease_token: null,
         lease_expires_at: null,
@@ -539,6 +861,64 @@ export class JobLifecycleService {
       }, client);
       await client.query('COMMIT');
       return { job, attempt, leaseToken };
+    } catch (error) {
+      await client.query('ROLLBACK').catch((): undefined => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  async claimProcessingBatch(
+    provider: string,
+    limit: number,
+    leaseOwner = `worker-processing:${process.pid}:${randomUUID()}`,
+    workspaceIds?: string[]
+  ): Promise<ProcessingClaim[]> {
+    const client = await getClient();
+    try {
+      await client.query('BEGIN');
+      const candidates = await this.workerRepo.lockEligibleProcessing(
+        client,
+        provider,
+        limit,
+        workspaceIds
+      );
+      const now = this.now();
+      const leaseExpiresAt = new Date(now.getTime() + this.processingLeaseMs);
+      const claims: ProcessingClaim[] = [];
+      for (const candidate of candidates) {
+        const job = await this.jobRepo.lockForUpdate(client, candidate.jobId);
+        if (!job || job.status !== 'processing') continue;
+        const leaseToken = randomUUID();
+        const attempt = await this.attemptRepo.claimProcessing(
+          client,
+          candidate.attemptId,
+          leaseOwner,
+          leaseToken,
+          leaseExpiresAt,
+          now
+        );
+        if (!attempt) continue;
+        await this.eventRepo.insert({
+          collectionJobId: job.id,
+          attemptId: attempt.id,
+          eventType: 'attempt.processing_claimed',
+          eventKey: `attempt:${attempt.id}:processing-claimed:${leaseToken}`,
+          stage: 'processing',
+          fromStatus: attempt.status,
+          toStatus: attempt.status,
+          details: {
+            leaseOwner,
+            leaseExpiresAt: leaseExpiresAt.toISOString(),
+            processingRetryCount: attempt.processing_retry_count,
+            automated: true,
+          },
+        }, client);
+        claims.push({ job, attempt, leaseToken });
+      }
+      await client.query('COMMIT');
+      return claims;
     } catch (error) {
       await client.query('ROLLBACK').catch((): undefined => undefined);
       throw error;
@@ -832,72 +1212,81 @@ export class JobLifecycleService {
     }
   }
 
-  async completeProcessing(
-    attemptId: string,
-    resultSummary: Record<string, unknown>
-  ): Promise<CollectionJobRecord> {
-    return this.finishProcessing(attemptId, 'succeeded', resultSummary);
-  }
+  private async claimLockedDispatch(
+    client: PoolClient,
+    job: CollectionJobRecord,
+    provider: string,
+    leaseOwner: string,
+    now: Date
+  ): Promise<DispatchClaim | null> {
+    if (
+      job.status !== 'pending'
+      || (job.next_attempt_at && new Date(job.next_attempt_at).getTime() > now.getTime())
+    ) {
+      return null;
+    }
 
-  async failProcessing(attemptId: string, error: Error): Promise<CollectionJobRecord> {
-    return this.finishProcessing(attemptId, 'failed', null, error);
-  }
-
-  private async finishProcessing(
-    attemptId: string,
-    status: 'succeeded' | 'failed',
-    resultSummary: Record<string, unknown> | null,
-    error?: Error
-  ): Promise<CollectionJobRecord> {
-    const client = await getClient();
-    try {
-      await client.query('BEGIN');
-      const attempt = await this.attemptRepo.lockById(client, attemptId);
-      if (!attempt) throw new Error(`Attempt not found: ${attemptId}`);
-      const job = await this.jobRepo.lockForUpdate(client, attempt.collection_job_id);
-      if (!job) throw new Error(`Job not found for attempt: ${attemptId}`);
-      if (attempt.status !== 'processing') {
-        await client.query('COMMIT');
-        return job;
-      }
-
-      const now = this.now();
-      const finalAttempt = await this.attemptRepo.update(client, attempt.id, {
-        status,
-        completed_at: now,
-        processing_stage: status === 'succeeded' ? 'completed' : 'failed',
-        failure_stage: status === 'failed' ? 'processing' : null,
-        failure_code: status === 'failed' ? 'processing_legacy_failure' : null,
-        error_message: error?.message ?? null,
-        retryable: status === 'failed' ? false : null,
-        result_summary: resultSummary,
-      });
-      const finalJob = await this.jobRepo.updateWithClient(client, job.id, {
-        status: status === 'succeeded' ? 'completed' : 'failed',
+    const attemptNumber = await this.attemptRepo.nextAttemptNumber(client, job.id);
+    if (attemptNumber > maximumAttempts(job.max_retries)) {
+      const failedJob = await this.jobRepo.updateWithClient(client, job.id, {
+        status: 'failed',
         completed_at: now,
         last_transition_at: now,
+        terminal_reason_code: 'retry_budget_exhausted',
         next_attempt_at: null,
-        terminal_reason_code: status === 'failed' ? 'processing_legacy_failure' : null,
-        error_message: error ? `Ingestion failed: ${error.message}` : null,
-        result_summary: resultSummary,
+        error_message: 'Retry budget exhausted before dispatch claim',
       });
       await this.eventRepo.insert({
         collectionJobId: job.id,
-        attemptId: attempt.id,
-        eventType: status === 'succeeded' ? 'attempt.completed' : 'attempt.processing_failed',
-        eventKey: `attempt:${attempt.id}:processing:${status}`,
-        stage: 'processing',
-        fromStatus: attempt.status,
-        toStatus: finalAttempt.status,
-        details: error ? { error: error.message } : { resultSummary },
+        eventType: 'job.retry_budget_exhausted',
+        eventKey: `job:${job.id}:retry-budget-exhausted`,
+        stage: 'dispatch',
+        fromStatus: job.status,
+        toStatus: failedJob.status,
+        details: { attemptNumber, maximumAttempts: maximumAttempts(job.max_retries) },
       }, client);
-      await client.query('COMMIT');
-      return finalJob;
-    } catch (caught) {
-      await client.query('ROLLBACK').catch((): undefined => undefined);
-      throw caught;
-    } finally {
-      client.release();
+      return null;
     }
+
+    const leaseToken = randomUUID();
+    const leaseExpiresAt = new Date(now.getTime() + this.dispatchLeaseMs);
+    const attempt = await this.attemptRepo.create(client, {
+      collectionJobId: job.id,
+      attemptNumber,
+      status: 'dispatching',
+      provider,
+      leaseOwner,
+      leaseToken,
+      leaseExpiresAt,
+      dispatchStartedAt: now,
+    });
+    const updatedJob = await this.jobRepo.updateWithClient(client, job.id, {
+      status: 'dispatching',
+      provider,
+      provider_run_id: null,
+      next_attempt_at: null,
+      started_at: job.started_at ?? now,
+      completed_at: null,
+      last_transition_at: now,
+      terminal_reason_code: null,
+      error_message: null,
+    });
+    await this.eventRepo.insert({
+      collectionJobId: job.id,
+      attemptId: attempt.id,
+      eventType: 'attempt.dispatch_claimed',
+      eventKey: `attempt:${attempt.id}:dispatch-claimed`,
+      stage: 'dispatch',
+      fromStatus: job.status,
+      toStatus: updatedJob.status,
+      details: {
+        attemptNumber,
+        provider,
+        leaseOwner,
+        leaseExpiresAt: leaseExpiresAt.toISOString(),
+      },
+    }, client);
+    return { job: updatedJob, attempt, leaseToken };
   }
+
 }
