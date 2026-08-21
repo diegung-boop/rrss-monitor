@@ -2,7 +2,7 @@
 
 import React, { useEffect, useState, useCallback } from 'react';
 import { useRouter, useParams } from 'next/navigation';
-import { useWorkspace } from '../../../context/workspace-context';
+import { useWorkspace } from '../../../../context/workspace-context';
 import {
   ArrowLeft,
   Layers,

@@ -17,7 +17,13 @@ export async function GET(request: Request) {
     // 2. Fetch only authorized organization and workspace data
     const tenantData = await getAuthorizedTenantData(user.id);
 
-    return NextResponse.json(tenantData);
+    return NextResponse.json({
+      user: {
+        id: user.id,
+        email: user.email ?? null,
+      },
+      ...tenantData,
+    });
   } catch (err: any) {
     console.error('API Error in /api/workspaces:', err);
     return NextResponse.json(
