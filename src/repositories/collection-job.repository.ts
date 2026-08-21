@@ -1,11 +1,12 @@
 import { query, getClient } from '../lib/db';
+import type { CollectionJobStatus } from '../domain/job-lifecycle';
 
 export interface CollectionJobRecord {
   id: string;
   workspace_id: string;
   source_id: string;
   job_type: 'profile' | 'posts' | 'comments' | 'full';
-  status: 'pending' | 'dispatched' | 'running' | 'processing' | 'completed' | 'failed' | 'partial';
+  status: CollectionJobStatus;
   target_identifier: string | null;
   input_params: Record<string, any>;
   provider: string | null;
@@ -17,6 +18,9 @@ export interface CollectionJobRecord {
   scheduled_at: Date | null;
   started_at: Date | null;
   completed_at: Date | null;
+  next_attempt_at: Date | null;
+  last_transition_at: Date;
+  terminal_reason_code: string | null;
   created_at: Date;
 }
 

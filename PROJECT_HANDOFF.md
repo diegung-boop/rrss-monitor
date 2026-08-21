@@ -1,6 +1,6 @@
 # PROJECT_HANDOFF.md
 
-> Documento gerado a partir do código real e de validações efetivamente executadas (build, typecheck, testes, `EXPLAIN ANALYZE`, browser real) na sessão que implementou os Milestones 3–6, e corrigido após auditoria preparatória pós-M6 em 2026-08-20. Não existe `git`, `task.md` ou `implementation_plan.md` neste repositório — este arquivo é a única fonte de continuidade entre sessões. Se algo aqui divergir do código, **o código vence**.
+> Documento gerado a partir do código real e de validações efetivamente executadas (build, typecheck, testes, `EXPLAIN ANALYZE`, browser real) na sessão que implementou os Milestones 3–6, corrigido após auditoria preparatória pós-M6 e atualizado com o M7-A Foundation em 2026-08-20. O projeto agora é um repositório Git; `main` contém o baseline aprovado até o Product M6 e o M7 está sendo desenvolvido na branch `m7-job-lifecycle-reliability`. Não existem `task.md` ou `implementation_plan.md`. Se algo aqui divergir do código, **o código vence**.
 >
 > **Regra de leitura:** as seções marcadas como **comportamento atual confirmado** descrevem exclusivamente o que já existe. Seções marcadas como **arquitetura desejada/futura** são propostas ainda não implementadas e não autorizam o início automático de um milestone.
 
@@ -28,12 +28,17 @@ Migrations, em ordem de aplicação:
 4. `20260820220000_feed_indexes.sql` (M4)
 5. `20260821090000_content_detail_indexes.sql` (M5)
 6. `20260821140000_collection_jobs_created_index.sql` (M6)
+7. `20260822090000_migration_checksums.sql` (M7-A)
+8. `20260822100000_job_lifecycle_foundation.sql` (M7-A)
+9. `20260822110000_job_lifecycle_backfill.sql` (M7-A)
+10. `20260822120000_job_lifecycle_constraints.sql` (M7-A)
+11. `20260822130000_rls_default_deny.sql` (M7-A)
 
 Aplicadas via `npx tsx scripts/apply-migrations.ts` (runner próprio, tabela `_migrations` de controle — não é o Supabase CLI).
 
-**Estado remoto confirmado na auditoria pós-M6:** as 6 migrations estão registradas em `_migrations`; tabelas, colunas, constraints, 20 índices customizados e triggers principais correspondem aos arquivos locais. Existe, porém, estado externo não reproduzido pelas migrations: todas as tabelas `public` do Supabase remoto estão com RLS habilitado e sem policies. Isso produz default-deny para os papéis do Data API, enquanto o app acessa dados por `DATABASE_URL` direto. Nenhuma migration local contém `ENABLE ROW LEVEL SECURITY`; portanto, essa postura depende de configuração/automação externa do ambiente e deve ser tratada como drift não versionado até ser formalizada.
+**Estado remoto confirmado após o M7-A:** as 11 migrations estão registradas em `_migrations`, todas com checksum SHA-256 correspondente aos bytes dos arquivos locais. As 15 tabelas `public` esperadas estão com RLS habilitado e sem policies. A migration `20260822130000_rls_default_deny.sql` agora reproduz explicitamente essa postura default-deny para os papéis do Data API. O app continua acessando dados server-side por `DATABASE_URL`; RLS não é `FORCE` para não bloquear o papel direto do banco.
 
-**Limitação do runner atual:** `_migrations` registra apenas o nome do arquivo, sem checksum ou hash do conteúdo. Uma migration já registrada que seja editada retroativamente não é detectada por `scripts/apply-migrations.ts`.
+**Runner atual confirmado:** `scripts/apply-migrations.ts` calcula SHA-256 dos bytes exatos de cada arquivo, serializa runners concorrentes com advisory lock de sessão, falha quando uma migration aplicada não existe localmente ou quando o checksum diverge, e grava SQL + registro do checksum na mesma transação. O upgrade legado é determinístico: cria/detecta `_migrations`, adiciona `checksum` nullable, preenche somente hashes nulos por trust-on-first-use e só então aplica `NOT NULL`, tudo numa transação; falha no bootstrap faz rollback integral e uma nova execução é segura. `scripts/register-migration.ts` usa o mesmo lock/bootstrap e recusa arquivos inexistentes ou hashes divergentes.
 
 ### Tabelas e relações
 
@@ -46,7 +51,9 @@ Aplicadas via `npx tsx scripts/apply-migrations.ts` (runner próprio, tabela `_m
 - **`actors`** (`id, source_id, external_id, platform_username, display_name, bio, avatar_url, profile_url, is_verified, current_followers, current_following, current_posts_count, platform_data`) — `UNIQUE(source_id, external_id)`. O perfil normalizado, resolvido por ID interno estável da plataforma.
 - **`contents`** (`id, source_id, actor_id, external_id, content_type, url, body, hashtags[], mentions[], media_type, media_urls[], current_likes, current_comments_count, current_views, current_shares, platform_data, published_at, first_collected_at, last_collected_at`) — `UNIQUE(source_id, external_id)`. **Não tem `workspace_id`** — todo escopo por workspace passa por `source_id → sources.workspace_id`.
 - **`interactions`** (`id, source_id, content_id, actor_id (nullable), external_id, interaction_type, body, author_external_id, author_username, parent_interaction_id, current_likes, platform_data, published_at, first_collected_at, last_collected_at`) — `UNIQUE(source_id, external_id)`. `parent_interaction_id` existe no schema mas **é sempre `null` na prática** (o normalizador do Instagram nunca resolve threading).
-- **`collection_jobs`** (`id, workspace_id, source_id, job_type, status, target_identifier, input_params, provider, provider_run_id, result_summary, retry_count, max_retries, error_message, scheduled_at, started_at, completed_at, created_at`) — **sem `updated_at`**. CHECK permite `pending|dispatched|running|processing|completed|failed|partial`, mas só `pending|dispatched|processing|completed|failed` são realmente escritos pelo código (ver seção 3).
+- **`collection_jobs`** (`id, workspace_id, source_id, job_type, status, target_identifier, input_params, provider, provider_run_id, result_summary, retry_count, max_retries, error_message, scheduled_at, started_at, completed_at, next_attempt_at, last_transition_at, terminal_reason_code, created_at`) — **sem `updated_at`**. CHECK permite `pending|dispatching|dispatched|running|processing|completed|failed|partial`, mas o lifecycle legado ainda só escreve `pending|dispatched|processing|completed|failed` (ver seção 3). `max_retries` significa retries adicionais: `3` permite 1 tentativa inicial + até 3 retries. Contadores negativos ou `retry_count > max_retries` são rejeitados.
+- **`collection_job_attempts`** — histórico por tentativa com número one-based, estado, identidade de provider/run, timestamps por estágio, lease/heartbeat, erro, retryability, resumo e metadata. `(collection_job_id, attempt_number)` e `(provider, provider_run_id)` são únicos; só uma tentativa ativa é permitida por job. `provider_run_id` pode passar de `NULL` a um valor uma vez e depois é imutável. **`provider` permanece nullable no M7-A exclusivamente para backfill legado incompleto; attempts criados pelo lifecycle novo no M7-B deverão obrigatoriamente ter provider conhecido e essa regra deve ser promovida a invariant/constraint compatível.**
+- **`collection_job_events`** — stream de auditoria por job/attempt com `event_key` idempotente opcional. É **append-only por contrato da camada de aplicação**: não há trigger bloqueando UPDATE/DELETE para preservar cascades; o repository futuro deve expor apenas INSERT e leitura, nunca update genérico.
 - **`raw_payloads`** (`id, collection_job_id, source_id, external_id, content_type, payload jsonb, is_processed, processing_error, collected_at`) — `UNIQUE(collection_job_id, source_id, external_id)`. Idempotente por job **somente quando `external_id` não é `NULL`**; no PostgreSQL, a constraint atual permite múltiplas linhas com `external_id = NULL`. O mesmo item pode ser salvo de novo em jobs diferentes (preserva histórico de observações — intencional). `is_processed` e `processing_error` existem no schema, mas nenhum código atual os atualiza.
 - **`metric_snapshots`** (`id, source_id, entity_type, entity_id, metric_name, value, previous_value, collection_job_id, captured_at`) — CHECK `entity_type IN ('actor','content','interaction')`. `entity_id` é polimórfico, sem FK formal (convenção de aplicação, não de schema).
 
@@ -87,13 +94,13 @@ Monitored Entity → Entity Source Link → Collection Job → CollectorProvider
 - `NormalizedIngestionService` captura erros individualmente por profile/post/comment, loga e continua. Consequentemente, um job pode terminar `completed` apesar de processamento parcial. `result_summary` informa apenas contagens processadas; não lista falhas de normalização.
 - `MetricSnapshotRepository.recordChange` transforma falhas em retorno `{status:'failed'}`; o normalizador não inspeciona esse retorno. Uma falha de snapshot também não impede `completed`.
 
-**Estados realmente usados**: `pending` (criação e retry), `dispatched`, `processing`, `completed`, `failed`. **`running` e `partial` nunca são escritos** — só existem no CHECK constraint, mortos na prática.
+**Estados realmente usados pelo lifecycle legado**: `pending` (criação e retry), `dispatched`, `processing`, `completed`, `failed`. `dispatching` foi adicionado ao schema para o claim do M7-B, mas ainda não é escrito pelo código funcional. **`running` e `partial` também ainda não são escritos**.
 
 **`result_summary`** (só setado em `completed`, nunca em `failed`): `{rawReceived, rawCreated, rawSkipped, rawFailed, actorsProcessed, contentsProcessed, interactionsProcessed}`. **Não existe contagem de "atualizados"** separada de "criados" nem contagem/descrição de erros individuais de normalização ou snapshots.
 
-**Retries** (`handleJobError`): erro retryable (timeout, rate limit, 429, 5xx) + `retry_count < max_retries` → `retry_count++`, `status='pending'`. Senão → `status='failed'`. **Não existe nada que redespache um job `pending` depois disso** (ver seção 7 — gap crítico).
+**Retries** (`handleJobError`): erro retryable (timeout, rate limit, 429, 5xx) + `retry_count < max_retries` → `retry_count++`, `status='pending'`. Senão → `status='failed'`. `max_retries` conta retries adicionais (`3` = até 4 attempts no total). **Ainda não existe nada que redespache um job `pending` depois disso** (ver seção 7 — gap crítico); o código legado também ainda não preenche `next_attempt_at` nas novas falhas.
 
-**Attempts/provider runs:** não existe tabela ou histórico de tentativas. `collection_jobs` possui um único `provider_run_id`; um redispatch futuro sobrescreveria esse valor, perdendo a referência da tentativa anterior. Também não existem `next_attempt_at`, backoff persistido, claim/lease ou heartbeat.
+**Attempts/provider runs após M7-A:** as tabelas e colunas de foundation existem, mas o dispatch/webhook legado ainda não cria nem atualiza attempts/events. O backfill remoto criou 2 attempts e 2 eventos de auditoria a partir dos 2 jobs `completed`, marcados com `legacyBackfill=true` e `historyIncomplete=true`; os `provider_run_id` existentes ficaram preservados por tentativa. Novos jobs ainda usam apenas `collection_jobs.provider_run_id`, portanto redispatch, claim/lease, backoff e heartbeat só se tornam reais quando o M7-B integrar o lifecycle ao foundation.
 
 **Acoplamento atual a Instagram:** apesar das interfaces e tabelas genéricas, `dispatchJob` envia sempre `sourceType: 'instagram'`; RAW detection importa `detectApifyItemType` do conector Instagram; a normalização importa diretamente `normalizeInstagramProfile/Post/Comment`; e a coleta manual trata o primeiro link ativo como Instagram sem consultar `sources.type`. Esse é comportamento atual, não apenas uma ressalva futura.
 
@@ -131,19 +138,26 @@ Rota dedicada (não modal) + retrofit do Feed pra sincronizar filtros na URL via
 ### Product M6 — Collection Jobs (`src/app/collection-jobs/` + `.../jobs/`)
 Lista paginada (cursor/keyset por `created_at`, `workspace_id` sempre escalar — mais simples que o Feed, sem o dance de resolução de sources), filtros (status/source/provider/target/período), detalhe do job com `result_summary` estruturado, duração/elapsed calculados só com timestamps suficientes, `provider_run_id` como informação técnica secundária, `retry_count`/`max_retries` visíveis, resolução de monitored entity via `target_identifier ↔ entity_source_links.platform_identifier` (documentada como reflexo do estado **atual** do vínculo, não garantia histórica). **Indicador visual explícito de job "preso"** (`pending` com `retry_count > 0` → badge "Awaiting retry N/max — no auto-redispatch") — decisão confirmada com o usuário para tornar visível, sem implementar, o gap de scheduler (seção 7).
 
+### M7-A — Job Lifecycle Foundation
+Foundation concluído sem alterar dispatch, webhook, processamento ou UI: migration tracking com checksum/lock/bootstrap legado; expansão de `collection_jobs`; tabelas `collection_job_attempts` e `collection_job_events`; backfill legado auditável; constraints, índices e triggers; RLS default-deny formalizado; tipos centrais em `src/domain/job-lifecycle.ts`; verificador read-only `scripts/verify-m7-a.ts`; e rollbacks manuais em `supabase/rollbacks/`.
+
+O backfill do banco remoto preservou os 2 `provider_run_id` existentes em 2 attempts e criou 2 eventos `attempt.legacy_backfilled`; ambos os históricos estão marcados como incompletos. Os 4 RAW existentes ficaram deliberadamente inalterados. `provider` nullable e ausência de trigger append-only nos eventos são decisões explícitas de compatibilidade do M7-A, com invariants da aplicação documentados para o M7-B. O índice único de job lógico ativo exigiu apenas separar dois alvos simultaneamente ativos numa fixture antiga de `collection-jobs.test.ts`.
+
 ---
 
 ## 5. Testes (estado real, verificado nesta sessão)
 
-- **15 arquivos** de teste em `src/__tests__/`.
-- **110 testes**, todos passando (`npx vitest run` — rodado 3x consecutivas sem flakiness durante o M6).
+- **17 arquivos** de teste em `src/__tests__/`.
+- **127 testes**, todos passando após o M7-A.
 - `npx tsc --noEmit` — limpo.
 - `npx next build` — limpo (Turbopack), todas as rotas compilam (ver seção 9 para lista completa).
 - Ambiente de teste é **Node puro** (sem `jsdom`/`@testing-library`) — toda a suíte testa rotas de API diretamente (`GET`/`POST` importadas e chamadas com `Request` real, contra banco Postgres real com seed/cleanup por teste). **Comportamento de frontend (sincronização de URL, cliques, navegação) não é coberto por teste automatizado** — só por validação manual em browser real (ver padrão na seção 10).
 
 **Revalidação pós-auditoria em 2026-08-20:** `npx tsc --noEmit` limpo; `npx vitest run` com acesso ao Supabase remoto = **15/15 arquivos e 110/110 testes passando**. A primeira tentativa dentro de sandbox sem acesso de rede falhou por DNS (`ENOTFOUND`), não por regressão do código.
 
-**Lacunas de cobertura confirmadas:** não há testes para replay/concorrência de webhook retryable, claim concorrente de scheduler/worker, recuperação após crash, histórico de attempts, atualização de `raw_payloads.is_processed`, falhas individuais de normalização refletidas no status/resumo ou lifecycle dos intervals de polling no frontend. `strictNullChecks` está explicitamente `false` em `tsconfig.json`, apesar de `null` versus `0` ser uma distinção importante do domínio.
+**Validação M7-A em 2026-08-20:** baseline anterior confirmado em **15/15 arquivos e 110/110 testes**; testes específicos de checksum/foundation em **2 arquivos e 17/17 testes**; suíte final em **17/17 arquivos e 127/127 testes**. O bootstrap cobre banco legado sem coluna, coluna nullable parcial, instalação limpa, segunda execução no-op, falha + repetição segura, mismatch, concorrência e bytes exatos. `scripts/verify-m7-a.ts` confirmou 11 checksums, 2/2 attempts/eventos de backfill, zero attempts inválidos e RLS default-deny nas 15 tabelas.
+
+**Lacunas de cobertura confirmadas:** não há testes para replay/concorrência de webhook retryable, claim concorrente de scheduler/worker, recuperação após crash, criação de attempts pelo lifecycle real, atualização de `raw_payloads.is_processed`, falhas individuais de normalização refletidas no status/resumo ou lifecycle dos intervals de polling no frontend. `strictNullChecks` está explicitamente `false` em `tsconfig.json`, apesar de `null` versus `0` ser uma distinção importante do domínio.
 
 ---
 
@@ -181,8 +195,8 @@ Na tela de Monitored Entities, o mesmo job `pending` continua classificado como 
 ### Correção de lifecycle necessária antes de automatizar redispatch
 - **Failure webhook não é idempotente para retries:** o mesmo timeout pode incrementar `retry_count` novamente depois que o job volta a `pending`.
 - **Não há claim atômico para dispatch:** `dispatchJob` lê `pending` e chama o provider antes de qualquer transição/lease exclusiva; múltiplos workers futuros poderiam iniciar runs duplicados.
-- **Não há attempt history:** existe apenas um `provider_run_id`, que seria sobrescrito no próximo dispatch. Webhooks atrasados, auditoria e custos por tentativa não têm representação durável.
-- **Não há recuperação de crash:** faltam lease, heartbeat e regras para jobs abandonados em `dispatched` ou `processing`.
+- **Foundation de attempts ainda não está integrada:** o schema preserva o backfill legado, mas o código funcional continua consultando e sobrescrevendo apenas `collection_jobs.provider_run_id`. Webhooks atrasados e novos custos por tentativa ainda não usam a representação durável.
+- **Não há recuperação de crash:** as colunas de lease/heartbeat existem, mas ainda não há claim, renovação ou regras executáveis para jobs abandonados em `dispatched` ou `processing`.
 - **Semântica de falha é inconsistente:** failure do provider passa por `handleJobError`; falha global de ingestão vai direto a `failed`; falhas individuais de normalização/snapshot podem terminar como `completed` parcial sem indicação estruturada.
 
 ### Outras limitações reais confirmadas
@@ -196,32 +210,35 @@ Na tela de Monitored Entities, o mesmo job `pending` continua classificado como 
 - **`interactions.parent_interaction_id` sempre `null`** — não há dado real de threading; o Content Detail (M5) deliberadamente renderiza comentários como lista plana, não fabrica hierarquia.
 - **`SUPABASE_SERVICE_ROLE_KEY`** é exigida no schema de env (`src/lib/env.ts`) mas nunca referenciada em nenhum código — não é risco (não exposta), mas é configuração morta.
 - **`collection_jobs` não tem índice composto incluindo `status`/`provider`** — o índice novo do M6 (`workspace_id, created_at, id`) é suficiente no volume atual (validado com `EXPLAIN ANALYZE` contra ~23k linhas sintéticas), mas deve ser reavaliado se o volume de jobs por workspace crescer ordens de magnitude.
-- **RLS remoto não está nas migrations** — o ambiente auditado está default-deny via RLS sem policies, mas essa configuração não é reproduzida pelos arquivos SQL locais.
+- **RLS default-deny agora está versionado, mas não substitui autorização da aplicação** — não existem policies; os papéis do Data API ficam bloqueados, enquanto todas as rotas ainda devem validar usuário e workspace antes de usar a conexão direta do servidor.
 - **`strictNullChecks = false`** — reduz a capacidade do TypeScript de proteger a regra de domínio `null ≠ 0` e já permite contratos frontend mais estreitos que as colunas nullable retornadas pelas APIs.
-- **Migration tracking sem checksum** — o runner considera apenas o filename; com ausência de Git, não há mecanismo confiável para detectar conteúdo alterado após aplicação.
+- **Exceção temporária de provider no attempt** — `collection_job_attempts.provider` é nullable apenas para backfill legado. O M7-B deve impedir na aplicação attempts novos sem provider e promover a regra para constraint compatível quando assumir integralmente a criação.
 
-### Arquitetura desejada/futura — **não implementada**
+### Arquitetura desejada/futura — **M7-B a M7-E ainda não implementados**
 
-Um milestone de confiabilidade de jobs deveria, se aprovado, definir antes do código: estado de tentativa separado do job lógico; `next_attempt_at` com backoff/jitter; claim atômico com lease; histórico imutável de `provider_run_id`; idempotência para webhooks de sucesso e falha; tratamento de entregas atrasadas; recuperação de `dispatched`/`processing`; política explícita para falhas de provider, RAW, normalização e snapshots; e encerramento/deduplicação do polling frontend. Nenhum desses mecanismos existe atualmente.
+O M7 foi aprovado em cinco fases e somente o M7-A está concluído. O foundation já representa tentativa, provider run imutável, agenda, lease e eventos no schema; ainda faltam os comportamentos executáveis: M7-B integra claim atômico, dispatch por attempt, webhook replay-safe e backoff; M7-C torna processamento durável a partir de RAW, implementa processing retries/`partial`/crash recovery e resolve RAW sem `external_id`; M7-D adiciona worker/scheduler/recovery/observabilidade; M7-E expõe timeline/estados e corrige polling/UI. A decisão de dispatch ambíguo é conservadora: não redespachar automaticamente sem certeza de que o provider não criou o run. Profile vazio é falha retryable de contrato; posts/comments vazios podem concluir com sucesso. `partial` será terminal, separado e incluído no denominador das métricas.
 
 ---
 
 ## 8. Roadmap imediato
 
-**Nenhum próximo milestone foi iniciado.** Antes de começar qualquer nova funcionalidade, a próxima sessão deve, nessa ordem:
+**M7-A está concluído; M7-B ainda não foi iniciado e exige aprovação explícita.** Antes de avançar, a próxima sessão deve, nessa ordem:
 1. Ler este `PROJECT_HANDOFF.md` por completo.
 2. Verificar se ele ainda corresponde ao código real (grep/leitura direta — não presumir).
 3. Rodar `npx tsc --noEmit`, `npx next build` e `npx vitest run` e confirmar que o estado descrito na seção 5 ainda bate.
-4. Inspecionar se houve alterações desde a escrita deste documento (não há git — comparar timestamps de arquivo ou perguntar ao usuário).
-5. Só então planejar o próximo milestone — em modo de planejamento explícito, apresentando o plano e aguardando aprovação antes de implementar, seguindo o padrão já estabelecido nos Milestones 3–6 desta sessão.
+4. Rodar `git status` na branch `m7-job-lifecycle-reliability` e inspecionar alterações locais.
+5. Rodar `npx tsx scripts/apply-migrations.ts` e confirmar no-op/checksums, seguido de `npx tsx scripts/verify-m7-a.ts`.
+6. Só então detalhar/confirmar o M7-B, sem avançar silenciosamente para C–E.
 
-**Candidato arquitetural prioritário sugerido**: **Job Lifecycle Reliability / Automatic Retry Execution** — é o gap mais concretamente documentado (seção 7) e o que mais diretamente completa a promessa operacional já construída no M6 (visibilidade sem ação). Não deve ser reduzido a "adicionar um cron": claim atômico, attempts, idempotência de failure webhooks, recuperação e observabilidade são pré-requisitos para redispatch seguro. **O escopo do próximo milestone ainda precisa ser confirmado explicitamente pelo usuário; M7 não foi iniciado.**
+**Próxima fase aprovada apenas como arquitetura, não como implementação:** **M7-B Lifecycle** — claim atômico, criação de attempt com provider obrigatório, dispatch por attempt, provider run imutável, idempotência de webhook em sucesso/falha, replay e webhooks atrasados, retry/backoff e testes de concorrência. Scheduler/worker permanece M7-D; não deve ser antecipado no M7-B.
 
 ---
 
 ## 9. Arquivos críticos (caminhos reais)
 
-**Migrations**: `supabase/migrations/*.sql` (6 arquivos, listados na seção 2) — aplicadas via `npx tsx scripts/apply-migrations.ts`.
+**Migrations**: `supabase/migrations/*.sql` (11 arquivos, listados na seção 2) — aplicadas via `npx tsx scripts/apply-migrations.ts`. Rollbacks manuais, executados em ordem reversa e nunca pelo runner automaticamente, ficam em `supabase/rollbacks/`.
+
+**Migration tooling M7-A**: `scripts/migration-state.ts`, `scripts/apply-migrations.ts`, `scripts/register-migration.ts`, `scripts/verify-m7-a.ts`.
 
 **Auth/autorização**: `src/lib/auth.ts` (`getUserFromRequest`, `checkWorkspaceAuthorization`, `getAuthorizedTenantData`), `src/lib/supabase-server.ts` (client Supabase só com anon key, usado só pra verificar JWT).
 
@@ -231,7 +248,7 @@ Um milestone de confiabilidade de jobs deveria, se aprovado, definir antes do c�
 
 **Normalizadores/schemas (Instagram)**: `src/connectors/instagram/{normalizer,schemas}.ts`, `src/lib/normalization.ts` (`normalizeInstagramHandle`).
 
-**Domínio**: `src/domain/types.ts` (`NormalizedActor/Content/Interaction`).
+**Domínio**: `src/domain/types.ts` (`NormalizedActor/Content/Interaction`) e `src/domain/job-lifecycle.ts` (estados e semântica `maximumAttempts = max_retries + 1`).
 
 **API routes** (todas sob `src/app/api/workspaces/[workspaceId]/` salvo indicado):
 - `route.ts` — lista workspaces/orgs do usuário
@@ -244,7 +261,7 @@ Um milestone de confiabilidade de jobs deveria, se aprovado, definir antes do c�
 
 **Páginas principais**: `src/app/layout.tsx`, `layout-shell.tsx`, `src/context/workspace-context.tsx`, `src/app/overview/page.tsx`, `src/app/monitored-entities/page.tsx`, `src/app/feed/page.tsx` + `feed/[contentId]/page.tsx`, `src/app/collection-jobs/page.tsx` + `collection-jobs/[jobId]/page.tsx`, `src/app/globals.css` (design system único, CSS puro sem framework).
 
-**Testes**: `src/__tests__/*.test.ts` (15 arquivos, listados na seção 5).
+**Testes**: `src/__tests__/*.test.ts` (17 arquivos, estado descrito na seção 5), incluindo `migration-checksum.test.ts` e `job-lifecycle-foundation.test.ts`.
 
 ---
 
@@ -255,7 +272,7 @@ Um milestone de confiabilidade de jobs deveria, se aprovado, definir antes do c�
 - **Não duplicar infraestrutura** — repositories, padrões de auth, cursor/keyset, resolução sem N+1 e design system (`globals.css`) já existem; reaproveitar, não reinventar.
 - **Não implementar milestones automaticamente** — cada milestone desta sessão foi planejado, apresentado e aprovado explicitamente antes de qualquer código ser escrito.
 - **Sempre planejar primeiro alterações arquiteturais** — usar modo de planejamento, investigar o código real, questionar decisões relevantes com o usuário antes de escolher silenciosamente entre alternativas.
-- **Manter compatibilidade com os testes existentes** — 110 testes passando é a linha de base; qualquer mudança que quebre um teste existente precisa ser justificada, não silenciada.
+- **Manter compatibilidade com os testes existentes** — 127 testes passando é a linha de base pós-M7-A; qualquer mudança que quebre um teste existente precisa ser justificada, não silenciada.
 - **Adicionar cobertura antes de confiar no retry automático** — failure webhook duplicado/concorrente, claim de múltiplos workers, webhooks atrasados, crash recovery, falha parcial de normalização e cleanup de polling são cenários atualmente sem teste.
 - **Validar migrations/índices com dados reais ou sintéticos relevantes** — `EXPLAIN ANALYZE` contra volume realista antes de considerar um índice novo pronto, não só análise teórica (lição concreta do M4: `ANY(array)` derrubou o uso de índice de forma que só apareceu com dados sintéticos em volume, nunca seria pego só por leitura de código).
-- **Não confundir estado atual com arquitetura futura** — os mecanismos descritos como desejados na seção 7 não existem e só podem ser implementados após plano e aprovação explícita.
+- **Não confundir foundation com lifecycle executável** — o M7-A criou representação e invariants de schema; os mecanismos B–E descritos na seção 7 só podem ser implementados em suas fases separadas após aprovação explícita.

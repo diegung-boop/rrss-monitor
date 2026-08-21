@@ -93,7 +93,7 @@ describe('Collection Jobs', () => {
 
     const j4 = await query(
       `INSERT INTO collection_jobs (workspace_id, source_id, job_type, status, target_identifier, provider, provider_run_id, retry_count, max_retries, started_at, created_at)
-       VALUES ($1, $2, 'posts', 'dispatched', 'nasa', 'apify', 'run_xyz789', 0, 3, NOW() - INTERVAL '2 minutes', NOW() - INTERVAL '7 days')
+       VALUES ($1, $2, 'posts', 'dispatched', 'nasa_dispatched', 'apify', 'run_xyz789', 0, 3, NOW() - INTERVAL '2 minutes', NOW() - INTERVAL '7 days')
        RETURNING id`,
       [workspaceId, sourceId]
     );
@@ -250,7 +250,7 @@ describe('Collection Jobs', () => {
       expect(body.statuses.sort()).toEqual(['completed', 'dispatched', 'failed', 'pending'].sort());
       expect(body.sources.map((s: any) => s.type)).toEqual(['instagram']);
       expect(body.providers.sort()).toEqual(['apify', 'custom_provider'].sort());
-      expect(body.targets.sort()).toEqual(['nasa', 'spacex_unlinked'].sort());
+      expect(body.targets.sort()).toEqual(['nasa', 'nasa_dispatched', 'spacex_unlinked'].sort());
     });
   });
 
