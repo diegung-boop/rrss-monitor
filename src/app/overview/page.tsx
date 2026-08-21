@@ -3,7 +3,7 @@
 import React, { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { useWorkspace } from '../../context/workspace-context';
-import { 
+import {
   Users, 
   Rss, 
   Layers, 
@@ -18,6 +18,7 @@ import {
   Sparkles,
   ExternalLink
 } from 'lucide-react';
+import { summarizeRecentJobOutcomes } from '../../lib/job-lifecycle-view';
 
 interface TelemetryOverview {
   monitoredEntitiesCount: number;
@@ -132,17 +133,9 @@ export default function OverviewPage() {
     );
   }
 
-  // Calculate stats for collection jobs (success rate depends strictly on terminal runs: completed vs failed)
+  // Partial is terminal and belongs in the denominator, but never counts as a full success.
   const recentJobsList = data?.recentJobs || [];
-  const terminalJobs = recentJobsList.filter(j => ['completed', 'failed'].includes(j.status));
-  const completedJobsCount = terminalJobs.filter(j => j.status === 'completed').length;
-  const failedJobsCount = terminalJobs.filter(j => j.status === 'failed').length;
-  const runningJobsCount = recentJobsList.filter(j => ['running', 'processing', 'dispatched', 'pending'].includes(j.status)).length;
-  
-  const totalTerminalJobs = terminalJobs.length;
-  const jobSuccessRate = totalTerminalJobs > 0 
-    ? Math.round((completedJobsCount / totalTerminalJobs) * 100) 
-    : null;
+  const jobOutcomes = summarizeRecentJobOutcomes(recentJobsList.map((job) => job.status));
 
   // Calculate 24h content growth delta
   const count24h = data?.collectedContent24h || 0;
@@ -221,12 +214,12 @@ export default function OverviewPage() {
             </div>
           </div>
           <div className="metric-value">
-            {jobSuccessRate !== null ? `${jobSuccessRate}%` : 'N/A'}
+            {jobOutcomes.successRate !== null ? `${jobOutcomes.successRate}%` : 'N/A'}
           </div>
           <div className="metric-subtext">
-            {totalTerminalJobs > 0 
-              ? `Based on the last ${totalTerminalJobs} terminal runs`
-              : 'No completed or failed runs yet'
+            {jobOutcomes.terminal > 0
+              ? `Based on the last ${jobOutcomes.terminal} terminal runs`
+              : 'No terminal runs yet'
             }
           </div>
         </div>
@@ -244,8 +237,9 @@ export default function OverviewPage() {
             <div className="section-card-header">
               <h3 className="section-title">Collector Health Logs</h3>
               <div className="status-overview-row">
-                {runningJobsCount > 0 && <span className="status-badge running">{runningJobsCount} active</span>}
-                {failedJobsCount > 0 && <span className="status-badge failed">{failedJobsCount} failed</span>}
+                {jobOutcomes.active > 0 && <span className="status-badge running">{jobOutcomes.active} active</span>}
+                {jobOutcomes.partial > 0 && <span className="status-badge partial">{jobOutcomes.partial} partial</span>}
+                {jobOutcomes.failed > 0 && <span className="status-badge failed">{jobOutcomes.failed} failed</span>}
               </div>
             </div>
             

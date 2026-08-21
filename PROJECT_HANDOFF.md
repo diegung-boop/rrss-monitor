@@ -1,6 +1,6 @@
 # PROJECT_HANDOFF.md
 
-> Documento gerado a partir do código real e de validações efetivamente executadas, corrigido após auditoria preparatória pós-M6 e atualizado até o M7-D Automation em 2026-08-21. `main` contém o baseline aprovado até o Product M6 e o M7 está sendo desenvolvido na branch `m7-job-lifecycle-reliability`. Não existem `task.md` ou `implementation_plan.md`. Se algo aqui divergir do código, **o código vence**.
+> Documento gerado a partir do código real e de validações efetivamente executadas, corrigido após auditoria preparatória pós-M6 e atualizado até o M7-E Product/UI em 2026-08-21. `main` contém o baseline aprovado até o Product M6 e o M7 está sendo desenvolvido na branch `m7-job-lifecycle-reliability`. Não existem `task.md` ou `implementation_plan.md`. Se algo aqui divergir do código, **o código vence**.
 >
 > **Regra de leitura:** as seções marcadas como **comportamento atual confirmado** descrevem exclusivamente o que já existe. Seções marcadas como **arquitetura desejada/futura** são propostas ainda não implementadas e não autorizam o início automático de um milestone.
 
@@ -38,7 +38,7 @@ Migrations, em ordem de aplicação:
 
 Aplicadas via `npx tsx scripts/apply-migrations.ts` (runner próprio, tabela `_migrations` de controle — não é o Supabase CLI).
 
-**Estado remoto confirmado após o M7-D:** o M7-D não exige alteração de schema; permanecem 13 migrations registradas em `_migrations`, todas com checksum SHA-256 correspondente aos bytes dos arquivos locais. As 15 tabelas `public` esperadas estão com RLS habilitado e sem policies. A migration `20260822130000_rls_default_deny.sql` reproduz explicitamente essa postura default-deny para os papéis do Data API. O app continua acessando dados server-side por `DATABASE_URL`; RLS não é `FORCE` para não bloquear o papel direto do banco.
+**Estado remoto confirmado após o M7-E:** M7-D e M7-E não exigem alteração de schema; permanecem 13 migrations registradas em `_migrations`, todas com checksum SHA-256 correspondente aos bytes dos arquivos locais. As 15 tabelas `public` esperadas estão com RLS habilitado e sem policies. A migration `20260822130000_rls_default_deny.sql` reproduz explicitamente essa postura default-deny para os papéis do Data API. O app continua acessando dados server-side por `DATABASE_URL`; RLS não é `FORCE` para não bloquear o papel direto do banco.
 
 **Runner atual confirmado:** `scripts/apply-migrations.ts` calcula SHA-256 dos bytes exatos de cada arquivo, serializa runners concorrentes com advisory lock de sessão, falha quando uma migration aplicada não existe localmente ou quando o checksum diverge, e grava SQL + registro do checksum na mesma transação. O upgrade legado é determinístico: cria/detecta `_migrations`, adiciona `checksum` nullable, preenche somente hashes nulos por trust-on-first-use e só então aplica `NOT NULL`, tudo numa transação; falha no bootstrap faz rollback integral e uma nova execução é segura. `scripts/register-migration.ts` usa o mesmo lock/bootstrap e recusa arquivos inexistentes ou hashes divergentes.
 
@@ -131,13 +131,13 @@ Layout/sidebar/header (`src/app/layout-shell.tsx`), `WorkspaceProvider` (`src/co
 ### Product M2 — Overview (`src/app/api/workspaces/[workspaceId]/overview/route.ts`)
 Entidades/sources ativas, conteúdo 24h vs janela anterior, jobs recentes, crescimento de seguidores 7d, `topEngagementContent`. Decisões explícitas:
 - **Top Engagement ≠ Trending**: `likes + comments_count`, nomeado `topEngagementContent`, nunca `trendingContent`. Trending real (evolução temporal) é escopo futuro.
-- **Job Success Rate**: denominador só `completed`+`failed` (calculado client-side em `overview/page.tsx`, sobre os últimos 10 jobs retornados).
+- **Job Success Rate**: denominador `completed`+`partial`+`failed`, numerador somente `completed` (calculado client-side em `overview/page.tsx`, sobre os últimos 10 jobs retornados). `partial` é exibido separadamente de `failed` e nunca conta como sucesso integral.
 - **Follower growth 7d**: baseline = último snapshot **em ou antes de** `NOW() - INTERVAL '7 days'` (`DISTINCT ON (entity_id) ... WHERE captured_at <= NOW() - INTERVAL '7 days' ORDER BY captured_at DESC`), não o primeiro snapshot dentro da janela.
 
 ### Product M3 — Monitored Entities
 CRUD completo (`src/app/api/workspaces/[workspaceId]/monitored-entities/`), normalização de handle Instagram (`src/lib/normalization.ts::normalizeInstagramHandle`, aceita `nasa`/`@nasa`/URL completa), coleta manual com dedup por advisory lock + dispatch aguardado-mas-rápido (ambos validados com teste de concorrência real), rota de webhook Apify (gap fechado nesta sessão).
 
-**Limitação operacional da UI M3:** `pending|dispatched|running|processing` são tratados como ativos e registrados para polling a cada 3 segundos. Um retry preso em `pending` é consultado indefinidamente. `activePolls` não é usado para impedir registro duplicado e os intervals não têm cleanup geral no unmount/troca de workspace; reloads internos podem criar polling duplicado.
+**Polling após M7-E:** `pending|dispatching|dispatched|running|processing` são tratados como ativos por um único controlador por workspace. O controlador usa `setTimeout` somente depois de a rodada anterior terminar, nunca sobrepõe requests, aborta e remove listeners/timers em unmount ou troca de workspace, pausa com a página oculta e limita o polling a 100 ciclos em foreground (aproximadamente 5 minutos no intervalo padrão de 3 segundos). O usuário pode retomar explicitamente; a execução server-side continua independente da UI.
 
 ### Product M4 — Unified Feed (`src/app/feed/page.tsx` + `.../feed/route.ts`)
 Paginação cursor/keyset (`(chave, id) < (cursor.v, cursor.id)`), busca full-text via `to_tsvector('portuguese', body) @@ plainto_tsquery(...)` (índice GIN já existente, sem extensão nova), filtros (source/monitored entity/actor/tipo/período/busca), 3 ordenações (`recent`/`oldest`/`engagement`). **Achado crítico validado com `EXPLAIN ANALYZE` real**: `source_id = ANY($array)` — mesmo com 1 elemento — faz o Postgres descartar o índice composto e cair num Sort completo; a correção é despachar `source_id = $1` (escalar) quando há exatamente 1 source, caindo pra `ANY()` só com múltiplas. Resolução de monitored entity → actors via `LOWER(actors.platform_username) = entity_source_links.platform_identifier` (não via `actor_id`, que nunca é populado). Filtros só passaram a sincronizar com a URL no M5 (retrofit).
@@ -146,7 +146,7 @@ Paginação cursor/keyset (`(chave, id) < (cursor.v, cursor.id)`), busca full-te
 Rota dedicada (não modal) + retrofit do Feed pra sincronizar filtros na URL via `router.replace`. Galeria de mídia completa (não só a 1ª), histórico de métricas via `MetricSnapshotRepository.findByEntity` reaproveitado, `hasSufficientHistory` (`points.length >= 2`) evita fabricar tendência com 0-1 pontos. Comentários paginados (`recent`/`top`, cursor/keyset), autor com fallback (`author_username`/`author_external_id` quando `actor_id` é nulo). Deep link funciona sem passar pelo Feed. `EXPLAIN ANALYZE` confirmou que `content_id` escalar (nunca `ANY()` aqui) usa os índices perfeitamente.
 
 ### Product M6 — Collection Jobs (`src/app/collection-jobs/` + `.../jobs/`)
-Lista paginada (cursor/keyset por `created_at`, `workspace_id` sempre escalar — mais simples que o Feed, sem o dance de resolução de sources), filtros (status/source/provider/target/período), detalhe do job com `result_summary` estruturado, duração/elapsed calculados só com timestamps suficientes, `provider_run_id` como informação técnica secundária, `retry_count`/`max_retries` visíveis, resolução de monitored entity via `target_identifier ↔ entity_source_links.platform_identifier` (documentada como reflexo do estado **atual** do vínculo, não garantia histórica). **Indicador visual explícito de job "preso"** (`pending` com `retry_count > 0` → badge "Awaiting retry N/max — no auto-redispatch") — decisão confirmada com o usuário para tornar visível, sem implementar, o gap de scheduler (seção 7).
+Lista paginada (cursor/keyset por `created_at`, `workspace_id` sempre escalar — mais simples que o Feed, sem o dance de resolução de sources), filtros (status/source/provider/target/período), detalhe do job com `result_summary` estruturado, duração/elapsed calculados só com timestamps suficientes, `provider_run_id` como informação técnica secundária, `retry_count`/`max_retries` visíveis, resolução de monitored entity via `target_identifier ↔ entity_source_links.platform_identifier` (documentada como reflexo do estado **atual** do vínculo, não garantia histórica). O indicador provisório de ausência de redispatch que existia no M6 foi removido no M7-E.
 
 ### M7-A — Job Lifecycle Foundation
 Foundation concluído sem alterar dispatch, webhook, processamento ou UI: migration tracking com checksum/lock/bootstrap legado; expansão de `collection_jobs`; tabelas `collection_job_attempts` e `collection_job_events`; backfill legado auditável; constraints, índices e triggers; RLS default-deny formalizado; tipos centrais em `src/domain/job-lifecycle.ts`; verificador read-only `scripts/verify-m7-a.ts`; e rollbacks manuais em `supabase/rollbacks/`.
@@ -162,12 +162,15 @@ RAW por attempt e dedupe para `external_id=NULL` implementados pela migration `2
 ### M7-D — Automation
 Worker Postgres-backed concluído com queues concorrentes `SKIP LOCKED`, recuperação de lease expirada em `dispatching|processing`, execução de retries `pending`, reconciliação de `dispatched|running` com o provider, quarentena conservadora de dispatch ambíguo, endpoint interno protegido por `CRON_SECRET`, métricas/backlog e eventos operacionais. Vercel Cron por minuto está configurado em `vercel.json`; Supabase Cron é fallback arquitetural chamando a mesma rota. O M7-D não alterou schema nem UI e removeu os antigos finalizadores de processing sem fencing que não tinham callers.
 
+### M7-E — Product/UI
+As APIs de leitura de jobs agora projetam attempt atual, contagem e histórico de attempts, retry budget com a semântica `max_retries = retries adicionais`, `next_attempt_at`, estágio de processamento, provider run por attempt e events cronológicos, sempre depois da autorização do workspace. A lista e o detalhe mostram `completed|partial|failed` separadamente, timeline auditável e `result_summary` v2 sem abandonar as chaves legadas. A Overview inclui `partial` no denominador da taxa de sucesso e o exibe separadamente. O aviso antigo de ausência de redispatch foi removido. O polling de Monitored Entities usa um único loop não sobreposto, cleanup/abort, pausa por visibilidade e limite em foreground.
+
 ---
 
 ## 5. Testes (estado real, verificado nesta sessão)
 
-- **21 arquivos** de teste em `src/__tests__/`.
-- **149 testes**, todos passando após o M7-D.
+- **23 arquivos** de teste em `src/__tests__/`.
+- **158 testes**, todos passando após o M7-E.
 - `npx tsc --noEmit` — limpo.
 - `npx next build` — limpo (Turbopack), todas as rotas compilam (ver seção 9 para lista completa).
 - Ambiente de teste é **Node puro** (sem `jsdom`/`@testing-library`) — toda a suíte testa rotas de API diretamente (`GET`/`POST` importadas e chamadas com `Request` real, contra banco Postgres real com seed/cleanup por teste). **Comportamento de frontend (sincronização de URL, cliques, navegação) não é coberto por teste automatizado** — só por validação manual em browser real (ver padrão na seção 10).
@@ -182,7 +185,9 @@ Worker Postgres-backed concluído com queues concorrentes `SKIP LOCKED`, recuper
 
 **Validação M7-D em 2026-08-21:** testes específicos integrados M7-B/C/D em **5 arquivos e 26/26 testes**; suíte completa em **21/21 arquivos e 149/149 testes**. A cobertura nova prova workers concorrentes, scheduler + coleta manual concorrentes, retomada da mesma attempt após crash pré-provider, quarentena após crash pós-aceite, reconciliação `dispatched → running → completed`, stale processing lease, escopo cross-tenant e autenticação/erro do endpoint interno. `npx tsc --noEmit` e `npx next build` passaram. Os planos ao vivo de `EXPLAIN ANALYZE` foram sub-millisecond no banco remoto atual (2 jobs/2 attempts); o planner escolheu sequential scan pelo volume mínimo, e os três índices parciais de fila (`pending_eligible`, `expired_lease`, `next_action`) foram confirmados no catálogo.
 
-**Lacunas de cobertura confirmadas:** todos os cenários de lifecycle/replay/recovery solicitados até o M7-D têm teste automatizado de integração. O lifecycle dos intervals de polling no frontend continua sem teste automatizado e só será corrigido no M7-E. `strictNullChecks` está explicitamente `false` em `tsconfig.json`, apesar de `null` versus `0` ser uma distinção importante do domínio.
+**Validação M7-E em 2026-08-21:** testes específicos de jobs, Overview, monitored entities, coleta manual, labels/métricas e polling em **6 arquivos e 40/40 testes**; suíte completa em **23/23 arquivos e 158/158 testes**. O controlador de polling tem cobertura para request lento sem overlap, cleanup com abort, pausa/retomada por visibilidade, limite em foreground e remoção de terminais incluindo `partial`. `npx tsc --noEmit`, `npx next build` e `git diff --check` passaram. A validação em Chrome real, com usuário/sessão Supabase e fixture temporários, confirmou visualmente lista, detalhe/timeline e Monitored Entities; o cleanup foi verificado com zero organizações e zero usuários de validação remanescentes.
+
+**Lacunas de cobertura confirmadas:** todos os cenários de lifecycle/replay/recovery solicitados até o M7-D têm teste automatizado de integração. A lógica pura do polling M7-E é testada, mas o projeto continua sem `jsdom`/testing-library, portanto composição visual, cliques e navegação são validados em browser real, não por teste DOM automatizado. `strictNullChecks` está explicitamente `false` em `tsconfig.json`, apesar de `null` versus `0` ser uma distinção importante do domínio.
 
 ---
 
@@ -214,9 +219,9 @@ O fluxo automático atual é:
 erro retryable seguro → attempt failed → retry_count++ → next_attempt_at → status='pending'
 → cron → claim SKIP LOCKED → novo attempt → dispatch
 ```
-O worker executa retries sem depender de novo clique. A rota de coleta manual continua tratando o mesmo target ativo como idempotente, e a corrida entre ela e o scheduler cria somente um attempt/run. **A UI M6 ainda exibe o badge e tooltip antigos dizendo que não há auto-redispatch; esse texto agora está incorreto e deve ser removido no M7-E.**
+O worker executa retries sem depender de novo clique. A rota de coleta manual continua tratando o mesmo target ativo como idempotente, e a corrida entre ela e o scheduler cria somente um attempt/run. A UI M7-E mostra o próximo retry, o budget e o histórico por attempt; o texto antigo dizendo que não existia redispatch foi removido.
 
-Na tela de Monitored Entities, jobs ativos ainda são consultados a cada 3 segundos. Embora retries agora avancem automaticamente, `activePolls` não deduplica intervalos e não existe cleanup geral no unmount/troca de workspace; polling duplicado ou infinito em falhas de rede continua sendo gap do M7-E.
+Na tela de Monitored Entities, jobs ativos são consultados pelo controlador único e limitado descrito na seção 4. O polling é apenas apresentação: scheduler/recovery continuam server-side mesmo quando a aba está oculta ou quando o limite de foreground foi atingido.
 
 ### Limites operacionais restantes após o M7-D
 - **Dispatch ambíguo exige intervenção:** por decisão conservadora, crash após a chamada começar e antes de persistir `provider_run_id` termina `failed/dispatch_ambiguous`. O sistema não tenta redespachar nem adivinhar o run remoto.
@@ -237,23 +242,23 @@ Na tela de Monitored Entities, jobs ativos ainda são consultados a cada 3 segun
 - **`strictNullChecks = false`** — reduz a capacidade do TypeScript de proteger a regra de domínio `null ≠ 0` e já permite contratos frontend mais estreitos que as colunas nullable retornadas pelas APIs.
 - **Exceção histórica de provider no attempt** — a constraint M7-B exige provider, salvo `metadata.legacyBackfill=true`; essa exceção deve permanecer apenas enquanto o histórico incompleto existir.
 
-### Arquitetura desejada/futura — **M7-E ainda não implementado**
+### Arquitetura desejada/futura
 
-M7-A, M7-B, M7-C e M7-D estão concluídos. M7-E expõe timeline/estados, inclui `partial` separadamente nas métricas, remove mensagens antigas sobre ausência de redispatch e corrige polling/UI.
+M7-A até M7-E estão concluídos na branch de lifecycle. Nenhum milestone posterior está autorizado ou definido neste documento.
 
 ---
 
 ## 8. Roadmap imediato
 
-**M7-A, M7-B, M7-C e M7-D estão concluídos; M7-E ainda depende de aprovação explícita.** Antes de avançar, deve-se:
+**M7-A, M7-B, M7-C, M7-D e M7-E estão concluídos na branch `m7-job-lifecycle-reliability`.** Antes de propor outro milestone, deve-se:
 1. Ler este `PROJECT_HANDOFF.md` por completo.
 2. Verificar se ele ainda corresponde ao código real (grep/leitura direta — não presumir).
 3. Rodar `npx tsc --noEmit`, `npx next build` e `npx vitest run` e confirmar que o estado descrito na seção 5 ainda bate.
 4. Rodar `git status` na branch `m7-job-lifecycle-reliability` e inspecionar alterações locais.
 5. Rodar `npx tsx scripts/apply-migrations.ts` e confirmar no-op/checksums, seguido de `npx tsx scripts/verify-m7-a.ts`.
-6. Confirmar o escopo do M7-E e implementá-lo em commit isolado.
+6. Definir e aprovar explicitamente o próximo escopo; a conclusão do M7 não autoriza merge na `main` nem início automático de outra fase.
 
-**Próxima fase candidata, não iniciada:** **M7-E Product/UI** — history/timeline de attempts/events, estados `partial|running`, denominadores de métricas, remoção do aviso antigo e término/deduplicação correta do polling.
+**Próxima fase:** não definida. O merge da branch do M7 na `main` depende de decisão explícita.
 
 ---
 
@@ -283,11 +288,11 @@ M7-A, M7-B, M7-C e M7-D estão concluídos. M7-E expõe timeline/estados, inclui
 - `src/app/api/webhooks/apify/route.ts` (fora do prefixo de workspace, é o callback da Apify)
 - `src/app/api/internal/collection-worker/route.ts` (fora do prefixo de workspace, endpoint global protegido por `CRON_SECRET` para Vercel/Supabase Cron)
 
-**Páginas principais**: `src/app/layout.tsx`, `layout-shell.tsx`, `src/context/workspace-context.tsx`, `src/app/overview/page.tsx`, `src/app/monitored-entities/page.tsx`, `src/app/feed/page.tsx` + `feed/[contentId]/page.tsx`, `src/app/collection-jobs/page.tsx` + `collection-jobs/[jobId]/page.tsx`, `src/app/globals.css` (design system único, CSS puro sem framework).
+**Páginas principais**: `src/app/layout.tsx`, `layout-shell.tsx`, `src/context/workspace-context.tsx`, `src/app/overview/page.tsx`, `src/app/monitored-entities/page.tsx`, `src/app/feed/page.tsx` + `feed/[contentId]/page.tsx`, `src/app/collection-jobs/page.tsx` + `collection-jobs/[jobId]/page.tsx`, `src/lib/job-lifecycle-view.ts`, `src/lib/workspace-job-poller.ts`, `src/app/globals.css` (design system único, CSS puro sem framework).
 
 **Scheduler/configuração**: `vercel.json` (cron por minuto), `.env.example` (`CRON_SECRET`, batch e time budget) e `src/lib/secret.ts` (comparações constant-time).
 
-**Testes**: `src/__tests__/*.test.ts` (21 arquivos, estado descrito na seção 5), incluindo `migration-checksum.test.ts`, `job-lifecycle-foundation.test.ts`, `job-lifecycle.test.ts`, `durable-processing.test.ts`, `collection-job-worker.test.ts` e `collection-worker-route.test.ts`.
+**Testes**: `src/__tests__/*.test.ts` (23 arquivos, estado descrito na seção 5), incluindo `migration-checksum.test.ts`, `job-lifecycle-foundation.test.ts`, `job-lifecycle.test.ts`, `durable-processing.test.ts`, `collection-job-worker.test.ts`, `collection-worker-route.test.ts`, `job-lifecycle-view.test.ts` e `workspace-job-poller.test.ts`.
 
 ---
 
@@ -298,7 +303,7 @@ M7-A, M7-B, M7-C e M7-D estão concluídos. M7-E expõe timeline/estados, inclui
 - **Não duplicar infraestrutura** — repositories, padrões de auth, cursor/keyset, resolução sem N+1 e design system (`globals.css`) já existem; reaproveitar, não reinventar.
 - **Não implementar milestones automaticamente** — cada milestone desta sessão foi planejado, apresentado e aprovado explicitamente antes de qualquer código ser escrito.
 - **Sempre planejar primeiro alterações arquiteturais** — usar modo de planejamento, investigar o código real, questionar decisões relevantes com o usuário antes de escolher silenciosamente entre alternativas.
-- **Manter compatibilidade com os testes existentes** — 149 testes passando é a linha de base pós-M7-D; qualquer mudança que quebre um teste existente precisa ser justificada, não silenciada.
-- **Preservar a cobertura do retry automático** — failure webhook duplicado/concorrente, claim de múltiplos workers, webhooks atrasados, crash recovery e falha parcial de normalização estão cobertos. Cleanup/deduplicação do polling ainda precisa de teste no M7-E.
+- **Manter compatibilidade com os testes existentes** — 158 testes passando é a linha de base pós-M7-E; qualquer mudança que quebre um teste existente precisa ser justificada, não silenciada.
+- **Preservar a cobertura do retry automático e da UI** — failure webhook duplicado/concorrente, claim de múltiplos workers, webhooks atrasados, crash recovery, falha parcial de normalização e lifecycle do polling estão cobertos.
 - **Validar migrations/índices com dados reais ou sintéticos relevantes** — `EXPLAIN ANALYZE` contra volume realista antes de considerar um índice novo pronto, não só análise teórica (lição concreta do M4: `ANY(array)` derrubou o uso de índice de forma que só apareceu com dados sintéticos em volume, nunca seria pego só por leitura de código).
-- **Não confundir scheduler ativo com UI concluída** — o M7-D executa retries/recovery, mas os avisos e polling do frontend só serão alinhados no M7-E.
+- **Não acoplar a execução à UI** — o M7-D executa retries/recovery server-side; o polling M7-E só observa estado e pode ser pausado/limitado sem afetar o worker.

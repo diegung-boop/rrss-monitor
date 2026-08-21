@@ -9,7 +9,30 @@ import {
   AlertTriangle,
   RefreshCw,
   Clock,
+  History,
 } from 'lucide-react';
+import {
+  formatAttemptPosition,
+  formatLifecycleLabel,
+  formatRetryBudget,
+  type RetryBudgetView,
+} from '../../lib/job-lifecycle-view';
+
+interface CurrentAttempt {
+  id: string;
+  attempt_number: number;
+  status: string;
+  provider: string | null;
+  provider_run_id: string | null;
+  provider_status: string | null;
+  processing_stage: string | null;
+  processing_retry_count: number;
+  next_action_at: string | null;
+  failure_stage: string | null;
+  failure_code: string | null;
+  retryable: boolean | null;
+  created_at: string;
+}
 
 interface JobItem {
   id: string;
@@ -20,6 +43,11 @@ interface JobItem {
   provider: string | null;
   retry_count: number;
   max_retries: number;
+  retry_budget: RetryBudgetView;
+  next_attempt_at: string | null;
+  terminal_reason_code: string | null;
+  attempt_count: number;
+  current_attempt: CurrentAttempt | null;
   error_message_preview: string | null;
   created_at: string;
   started_at: string | null;
@@ -95,6 +123,21 @@ function DurationCell({ job }: { job: JobItem }) {
     return <span className="job-duration-text">{formatDuration(job.elapsed_ms)} so far</span>;
   }
   return <span className="job-duration-text muted">—</span>;
+}
+
+function NextAction({ job }: { job: JobItem }) {
+  const next = job.next_attempt_at ?? job.current_attempt?.next_action_at;
+  if (!next) return <span className="job-lifecycle-secondary">No action scheduled</span>;
+  const timestamp = new Date(next);
+  const eligible = timestamp.getTime() <= Date.now();
+  return (
+    <span className="job-next-action">
+      <Clock size={11} />
+      {eligible
+        ? 'Eligible now'
+        : `Next ${timestamp.toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })}`}
+    </span>
+  );
 }
 
 export default function CollectionJobsPage() {
@@ -291,6 +334,8 @@ export default function CollectionJobsPage() {
                 <tr>
                   <th>Status</th>
                   <th>Target</th>
+                  <th>Current attempt</th>
+                  <th>Retry lifecycle</th>
                   <th>Source / Provider</th>
                   <th>Duration</th>
                   <th>Created</th>
@@ -302,9 +347,9 @@ export default function CollectionJobsPage() {
                     <td>
                       <div className="job-status-cell">
                         <span className={`status-badge-mini ${job.status}`}>{job.status}</span>
-                        {job.status === 'pending' && job.retry_count > 0 && (
-                          <span className="job-stuck-indicator" title="No automatic re-dispatch is configured for this workspace. This job will stay pending until it is manually re-triggered.">
-                            <Clock size={10} /> Awaiting retry {job.retry_count}/{job.max_retries} — no auto-redispatch
+                        {job.terminal_reason_code && (
+                          <span className="job-lifecycle-secondary">
+                            {formatLifecycleLabel(job.terminal_reason_code)}
                           </span>
                         )}
                       </div>
@@ -313,6 +358,41 @@ export default function CollectionJobsPage() {
                       <div className="job-target-cell">
                         <span className="table-cell-bold truncate-text-max">{job.target_identifier || '—'}</span>
                         {job.entity && <span className="job-target-entity-link">{job.entity.name}</span>}
+                      </div>
+                    </td>
+                    <td>
+                      {job.current_attempt ? (
+                        <div className="job-attempt-cell">
+                          <span className="table-cell-bold">
+                            {formatAttemptPosition(
+                              job.current_attempt.attempt_number,
+                              job.retry_budget.maximum_attempts
+                            )}
+                          </span>
+                          <span className={`status-badge-mini ${job.current_attempt.status}`}>
+                            {job.current_attempt.status}
+                          </span>
+                          {job.current_attempt.processing_stage && (
+                            <span className="job-lifecycle-secondary">
+                              {formatLifecycleLabel(job.current_attempt.processing_stage)}
+                            </span>
+                          )}
+                          {job.current_attempt.provider_run_id && (
+                            <span className="job-provider-run" title={job.current_attempt.provider_run_id}>
+                              Run {job.current_attempt.provider_run_id}
+                            </span>
+                          )}
+                        </div>
+                      ) : (
+                        <span className="job-lifecycle-secondary">No attempt recorded</span>
+                      )}
+                    </td>
+                    <td>
+                      <div className="job-attempt-cell">
+                        <span className="job-retry-budget">
+                          <History size={11} /> {formatRetryBudget(job.retry_budget)}
+                        </span>
+                        <NextAction job={job} />
                       </div>
                     </td>
                     <td>
